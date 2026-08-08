@@ -1,0 +1,7 @@
+{
+  "exit_code": 255,
+  "out": {
+    "0xff12": { "values": [16] },
+    "0xff10": { "values": [255] }
+  }
+}

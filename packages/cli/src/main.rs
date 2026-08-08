@@ -27,6 +27,7 @@ use modern8086_core::Cpu;
 mod compat;
 mod grade;
 mod include;
+mod lab_corpus;
 
 #[derive(Parser, Debug)]
 #[command(name = "m86", version, about = "Headless 8086 runner and autograder")]
@@ -91,6 +92,14 @@ enum Cmd {
         /// assemble to zero bytes.
         #[arg(long = "exclude", value_name = "PATTERN")]
         excludes: Vec<String>,
+    },
+    /// Walk a directory of lab-manual transcriptions and assert each
+    /// one's observed behavior against its sibling `.expected.json`.
+    /// Exit 0 if every entry passes, 1 otherwise.
+    LabCorpus {
+        path: PathBuf,
+        #[arg(long, default_value_t = 1_000_000)]
+        max_steps: usize,
     },
 }
 
@@ -287,6 +296,7 @@ fn main() -> ExitCode {
             junit,
         } => grade::run_spec(&spec, &submission, junit.as_deref()),
         Cmd::CompatReport { path, excludes } => compat::run(&path, &excludes),
+        Cmd::LabCorpus { path, max_steps } => lab_corpus::run(&path, max_steps),
     };
     match result {
         Ok(code) => ExitCode::from(code),

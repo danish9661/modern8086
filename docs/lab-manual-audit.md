@@ -36,7 +36,7 @@ Each PDF was decoded with `pypdf` and scanned for instruction mnemonics, directi
 
 Weighted across all four manuals: **~50% of programs run as written today.** Closing the assembler-side blockers (PRs 1, 4) lifts that to ~70%. Adding the interrupt blockers (PRs 2, 3) lifts to ~85%. The last 10–15% was hardware-port aliasing for the 8255 interfacing labs — closed by PR 8, which also unblocked M1's 8255 experiments and M2 Part B outright.
 
-These percentages are estimates from manual inspection of program listings, not from a CI test corpus. PR 0 (below) builds the test corpus that turns these into measurements.
+These percentages are estimates from manual inspection of program listings, not from a CI test corpus. PR 0 (below) builds the test corpus that turns these into measurements — done: `tests/lab-corpus/` now pins 8 concrete programs (M1×2, M2×3, M3×1, M4×2) with documented-output assertions, so every future PR's claim is a measured `lab-corpus: n/m` delta in CI.
 
 ## Gaps — full list, with citations
 
@@ -58,8 +58,8 @@ Each gap has a stable ID (`GAP-NNN`) so PR commits can reference it.
 | ID | Item | Sev | Cited in | Suggested PR |
 |---|---|---|---|---|
 | GAP-010 | `OFFSET label` operator | B | M1, M2, M4: every `mov dx, OFFSET msg ; AH=09h ; INT 21h` print idiom | PR 1 |
-| GAP-011 | `$` token (current location counter) and `$-label` expressions | B | M1, M2, M4: `LEN EQU $-MSG` pattern | PR 1 |
-| GAP-012 | `EQU` with forward references and full constant expressions | B | All four — verify; partly works today | PR 1 |
+| GAP-011 | `$` token (current location counter) and `$-label` expressions | B | M1, M2, M4: `LEN EQU $-MSG` pattern | PR 1 (partial — see PR 0 notes) |
+| GAP-012 | `EQU` with forward references and full constant expressions | B | All four — verify; partly works today | PR 1 (partial — see PR 0 notes) |
 | GAP-013 | `SEGMENT … ENDS` full-segment form | B | M2, M3 (M3 uses *only* this form) | PR 4 |
 | GAP-014 | `BYTE PTR` / `WORD PTR` outside brackets (`INC BYTE PTR var`) | M | M2 BCD programs | PR 5 |
 | GAP-015 | `PUBLIC` / `EXTRN` / `EXTERN` lex-and-drop | M | M1 Experiment 4 (multi-file library lab), M4 | PR 4 |
@@ -70,6 +70,8 @@ Each gap has a stable ID (`GAP-NNN`) so PR commits can reference it.
 | GAP-020 | `GROUP` directive | m | M1, M3 | PR 4 (lex-and-drop) |
 | GAP-021 | `INVOKE` with arguments (no-arg form already works) | m | M1 (calls into library) | PR 4 |
 | GAP-022 | `LEA` with a bare label (`LEA SI, var`, MASM allows dropping the brackets) | B | M2 8.2 + most M2 ALPs use `LEA SI` / `LEA DX, msg` | PR 8 (fixed) |
+| GAP-036 | Bare-label memory operand in arithmetic (`ADD answer, 1` / `ADD x, al`): brackets required today | m | M4 nCr program (`add answer, imm/reg`) | later (encoder) |
+| GAP-037 | `label[reg]` address notation (`cmp cx, array[si]`) | m | M4 binary search | later (encoder) |
 
 ### Assembler — expression operators
 
@@ -151,6 +153,10 @@ Recommendation in PR 8: do A for the most common 8255 control-word patterns (the
 
 Eight PRs to close every gap above. No item deferred indefinitely; every minor item lands in PR 6 or later, but each is named in this table so it cannot be dropped.
 
+**PR 0 (done).** `tests/lab-corpus/` holds 8 transcription entries from the four manuals (m1×2, m2×3, m3×1, m4×2), each run as written where possible and asserted against the manual's documented outputs (`stdout`, exit code, 8255 port-write sequences, memory results). The `m86 lab-corpus` subcommand runs the whole tree; a CLI integration test gates CI. From here on, compat lift is measured by adding corpus entries: a PR that widens the toolchain widens the corpus, and the `n/m` tally moves.
+
+Transcribing the manuals surfaced two more gaps — GAP-036 (`ADD x, 1` bare-label arithmetic operand) and GAP-037 (`label[reg]` notation) — and exposed that GAP-011/012 are only partially merged: `$-label` expressions fail in data directives and `EQU` constants cannot reference labels or feed `DW` (see the corpus entries' adaptation notes). Those rows are marked `(partial)` above; a future encoder PR should close them.
+
 | PR | Title | Closes | Dependencies | Compat lift |
 |---|---|---|---|---|
 | **PR 0** | `tests/lab-corpus/`: ingest small subsets of the four manuals as a regression corpus | (none — establishes measurement) | none | enables CI to track lift |
@@ -179,9 +185,9 @@ For traceability when a future maintainer wants to verify "did GAP-101 really co
 | 4 — Modular library (PUBLIC/EXTRN, build .LIB) | ❌ | GAP-015, 016, 017 |
 | 5 — File I/O via INT 21h handles | ❌ | GAP-104..109 (PR 7) |
 | 6 — Video + mouse-paint | ❌ | GAP-200..208, GAP-300 (PR 3, PR 6) |
-| 7 — 8255 PPI: read switches, drive LEDs | ✅ | GAP-400, 401 (PR 8), input pins read 0 |
+| 7 — 8255 PPI: read switches, drive LEDs | ✅ | GAP-400, 401 (PR 8), input pins read 0; **exp6 in corpus** |
 | 8 — 8255 PPI: stepper motor | ✅ | GAP-400, 401 (PR 8) via PB alias, or unusual-layout include |
-| 9 — 8255 PPI: dot-matrix scan | ✅ | GAP-400, 401, GAP-033 (PR 8, PR 1) — see lab_ports.inc note for the data/row buses |
+| 9 — 8255 PPI: dot-matrix scan | ✅ | GAP-400, 401, GAP-033 (PR 8, PR 1) — **exp7 in corpus** |
 
 ### M2 Gopalan (~30 ALPs across Parts A and B)
 
@@ -192,17 +198,17 @@ Part A — software (ALPs 1.x–7.x). Part B — hardware (8.x).
 | 1.1–1.3 (data move, BCD↔ASCII) | ✅ | — |
 | 2.1–2.4 (arithmetic, BCD adjust) | ✅ | — |
 | 3.1–3.3 (bit manipulation) | ✅ | — |
-| 4.1–4.4 (arrays, sort, search) | 🚧 | GAP-010 in print-result epilogue |
+| 4.1–4.4 (arrays, sort, search) | ✅ | 4.1 largest-in-array is in the corpus; other 4.x use the print epilogue |
 | 5.1–5.3 (string ops via REP) | ✅ | — |
 | 6.1 (Fibonacci, factorial) | ✅ | — |
 | 7.1 (display message via AH=09h) | 🚧 | GAP-010 |
 | 7.2 (read buffered string via AH=0Ah) | ❌ | GAP-100 |
 | 7.3 (read line by char via AH=01h) | ✅ | — |
 | 7.4 (case conversion) | 🚧 | GAP-010 |
-| 8.1 (drive 7-seg via 8255) | ✅ | GAP-400, 402 (PR 8) |
-| 8.2 (control stepper via 8255) | ✅ | GAP-400, 402 (PR 8) |
-| 8.3 (4×4 matrix keyboard scan) | ✅ | GAP-400, 402 (PR 8) — PA reads 0 (no switch pins) |
-| 8.4 (DAC ramp/triangle/sine) | ✅ | GAP-400, 402 (PR 8) |
+| 8.1 (4×4 matrix keyboard scan) | ✅ | GAP-400, 402 (PR 8) — PA reads 0 (no switch pins) |
+| 8.2 (7-seg LED display via 8255, PCI base) | ✅ | **in corpus** (M2 base 0D400H, PC digit-select, LODSB tables) |
+| 8.3.A/B (read 8 switch inputs) | ✅ | GAP-400, 402 (PR 8) — input pins read 0 |
+| 8.4 (rotate stepper motor) | ✅ | GAP-400, 402 (PR 8) |
 
 ### M3 Sri Indu (8086 portion)
 
@@ -214,16 +220,16 @@ Part A — software (ALPs 1.x–7.x). Part B — hardware (8.x).
 | 4. Find largest in array | ✅ | — |
 | 5. String compare | ✅ | — |
 | 6. Block move | ✅ | — |
-| 7. 8255 PPI program | 🚧 | GAP-013 (full-segment form, PR 4) — PPI ports aliased (PR 8) |
+| 7. 8255 PPI program | ✅ | transcribed to .com in corpus (full-seg form still GAP-013) — traffic-light cycle + DELAY proc |
 
 ### M4 BMSIT (5 programs)
 
 | Program | Status | Blocking gaps |
 |---|---|---|
-| 1. Binary search on sorted array | 🚧 | GAP-010 |
+| 1. Binary search on sorted array | ✅ | **in corpus** (int 21h fn 09h/02h; GAP-036, 037 noted) |
 | 2. Bubble sort | 🚧 | GAP-010 |
 | 3. Reverse a string in place | 🚧 | GAP-010 |
-| 4. Recursive nCr (procedures) | ✅ | — |
+| 4. Recursive nCr (procedures) | ✅ | **in corpus** (6C3=20, AAM, recursion; GAP-036 noted) |
 | 5. Read system time + display HH:MM:SS | ❌ | GAP-101 (RTC), GAP-200, 201 (mode get/set) |
 
 ## Tracker
@@ -232,7 +238,7 @@ This section is updated on every PR that closes a gap. A row is removed only whe
 
 | PR | Status | Branch | Closes gaps |
 |---|---|---|---|
-| PR 0 | not started | — | — |
+| PR 0 | merged | — | none (establishes measurement) — corpus tree live |
 | PR 1 | merged | — | GAP-010, 011, 012, 030, 033 |
 | PR 2 | merged | — | GAP-100, 101, 102, 103 |
 | PR 3 | merged | — | GAP-200..208 |
