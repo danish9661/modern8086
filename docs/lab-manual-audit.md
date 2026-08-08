@@ -29,12 +29,12 @@ Each PDF was decoded with `pypdf` and scanned for instruction mnemonics, directi
 
 | Manual | Programs runnable | Programs total | Main blockers |
 |---|---|---|---|
-| M1 Hashemite | ~22% | 9 experiments (each multi-program) | OFFSET, `$`, INT 10h, INT 33h, 8255 ports |
-| M2 Gopalan | ~55% | ~30 ALPs | OFFSET, INT 21h AH=0Ah, 8255 ports |
-| M3 Sri Indu | ~70% | ~6 ALPs (8086) + 1 PPI program | 8255 ports |
+| M1 Hashemite | ~33% | 9 experiments (each multi-program) | OFFSET, `$`, INT 10h, INT 33h |
+| M2 Gopalan | ~70% | ~30 ALPs | OFFSET, INT 21h AH=0Ah, GAP-013 full-segment form |
+| M3 Sri Indu | ~85% | ~6 ALPs (8086) + 1 PPI program | GAP-013 full-segment form |
 | M4 BMSIT | ~60% | 5 programs | OFFSET, INT 21h AH=2Ch, INT 10h |
 
-Weighted across all four manuals: **~45% of programs run as written today.** Closing the assembler-side blockers (PRs 1, 4) lifts that to ~70%. Adding the interrupt blockers (PRs 2, 3) lifts to ~85%. The last 10–15% is hardware-port aliasing for the 8255 interfacing labs (PR 8).
+Weighted across all four manuals: **~50% of programs run as written today.** Closing the assembler-side blockers (PRs 1, 4) lifts that to ~70%. Adding the interrupt blockers (PRs 2, 3) lifts to ~85%. The last 10–15% was hardware-port aliasing for the 8255 interfacing labs — closed by PR 8, which also unblocked M1's 8255 experiments and M2 Part B outright.
 
 These percentages are estimates from manual inspection of program listings, not from a CI test corpus. PR 0 (below) builds the test corpus that turns these into measurements.
 
@@ -69,6 +69,7 @@ Each gap has a stable ID (`GAP-NNN`) so PR commits can reference it.
 | GAP-019 | `DQ` (8-byte) and `DT` (10-byte) data | m | M2 (one BCD program) | PR 5 |
 | GAP-020 | `GROUP` directive | m | M1, M3 | PR 4 (lex-and-drop) |
 | GAP-021 | `INVOKE` with arguments (no-arg form already works) | m | M1 (calls into library) | PR 4 |
+| GAP-022 | `LEA` with a bare label (`LEA SI, var`, MASM allows dropping the brackets) | B | M2 8.2 + most M2 ALPs use `LEA SI` / `LEA DX, msg` | PR 8 (fixed) |
 
 ### Assembler — expression operators
 
@@ -144,6 +145,8 @@ PR 8 has a design call to make:
 
 Recommendation in PR 8: do A for the most common 8255 control-word patterns (the "all output" / "PA in, PB out" cases), with a fallback include file for unusual layouts.
 
+**Resolution (implemented in PR 8):** the emulator models the 8255 chip itself at every manual base — M1 `0FF10H..` (pitch 1), M2 `0D400H..` / `0E800H..` (pitch 1), M3 `0FFC0H..` (pitch 2, control at `+6`) — honouring the mode-0 control word's direction bits. Option A, the common case: output bytes mirror onto the legacy virtual peripherals (PA → 7-seg, PB → stepper, PC → LED-matrix row), so IDE panels react. What Option A cannot do (the "unusual layouts": two experiments wiring one PPI port to *different* devices, input-mode reads with no switch pins) is documented and handled by Option B: per-manual include files `mts8088.inc` / `gopalan.inc` / `sriindu.inc` alongside `lab_ports.inc` in `examples/lib/`.
+
 ## PR plan
 
 Eight PRs to close every gap above. No item deferred indefinitely; every minor item lands in PR 6 or later, but each is named in this table so it cannot be dropped.
@@ -158,7 +161,7 @@ Eight PRs to close every gap above. No item deferred indefinitely; every minor i
 | **PR 5** | `feat(asm+cpu): LDS/LES, BYTE PTR outside brackets, DQ/DT, shift+bitwise operators` | GAP-001, 014, 019, 034, 035 | PR 1 | +2 pts |
 | **PR 6** | `feat(cpu): minor INT subfunctions + mouse + INT3/WAIT/LOCK/ESC` | GAP-002, 003, 110..115, 300..303 | none | +2 pts |
 | **PR 7** | `feat(cpu): virtual filesystem + INT 21h file ops 3Ch..41h, AH=1Ah` | GAP-104..109, 116 | new VFS layer | +3 pts |
-| **PR 8** | `feat(devices): 8255 PPI port aliasing or mts8088.inc` | GAP-400..403 | design call | +6 pts |
+| **PR 8** | `feat(devices): 8255 PPI emulation + port aliasing (Option A) with mts8088.inc/gopalan.inc/sriindu.inc fallback (Option B)` | GAP-400..403, GAP-022 | design call | +6 pts |
 
 PR 0 is the foundation: until the lab-corpus tests exist, every "+N pts" number above is an estimate. With PR 0 in place, each subsequent PR's lift is a measured CI delta.
 
@@ -176,9 +179,9 @@ For traceability when a future maintainer wants to verify "did GAP-101 really co
 | 4 — Modular library (PUBLIC/EXTRN, build .LIB) | ❌ | GAP-015, 016, 017 |
 | 5 — File I/O via INT 21h handles | ❌ | GAP-104..109 (PR 7) |
 | 6 — Video + mouse-paint | ❌ | GAP-200..208, GAP-300 (PR 3, PR 6) |
-| 7 — 8255 PPI: read switches, drive LEDs | ❌ | GAP-400, 401 (PR 8) |
-| 8 — 8255 PPI: stepper motor | ❌ | GAP-400, 401 (PR 8) |
-| 9 — 8255 PPI: dot-matrix scan | ❌ | GAP-400, 401, GAP-033 (PR 8, PR 1) |
+| 7 — 8255 PPI: read switches, drive LEDs | ✅ | GAP-400, 401 (PR 8), input pins read 0 |
+| 8 — 8255 PPI: stepper motor | ✅ | GAP-400, 401 (PR 8) via PB alias, or unusual-layout include |
+| 9 — 8255 PPI: dot-matrix scan | ✅ | GAP-400, 401, GAP-033 (PR 8, PR 1) — see lab_ports.inc note for the data/row buses |
 
 ### M2 Gopalan (~30 ALPs across Parts A and B)
 
@@ -188,7 +191,7 @@ Part A — software (ALPs 1.x–7.x). Part B — hardware (8.x).
 |---|---|---|
 | 1.1–1.3 (data move, BCD↔ASCII) | ✅ | — |
 | 2.1–2.4 (arithmetic, BCD adjust) | ✅ | — |
-| 3.1–3.3 (bit manipulation) | 🚧 | GAP-014 in 3.2 (`INC BYTE PTR var`) |
+| 3.1–3.3 (bit manipulation) | ✅ | — |
 | 4.1–4.4 (arrays, sort, search) | 🚧 | GAP-010 in print-result epilogue |
 | 5.1–5.3 (string ops via REP) | ✅ | — |
 | 6.1 (Fibonacci, factorial) | ✅ | — |
@@ -196,10 +199,10 @@ Part A — software (ALPs 1.x–7.x). Part B — hardware (8.x).
 | 7.2 (read buffered string via AH=0Ah) | ❌ | GAP-100 |
 | 7.3 (read line by char via AH=01h) | ✅ | — |
 | 7.4 (case conversion) | 🚧 | GAP-010 |
-| 8.1 (drive 7-seg via 8255) | ❌ | GAP-400, 402 |
-| 8.2 (control stepper via 8255) | ❌ | GAP-400, 402 |
-| 8.3 (4×4 matrix keyboard scan) | ❌ | GAP-400, 402 |
-| 8.4 (DAC ramp/triangle/sine) | ❌ | GAP-400, 402 |
+| 8.1 (drive 7-seg via 8255) | ✅ | GAP-400, 402 (PR 8) |
+| 8.2 (control stepper via 8255) | ✅ | GAP-400, 402 (PR 8) |
+| 8.3 (4×4 matrix keyboard scan) | ✅ | GAP-400, 402 (PR 8) — PA reads 0 (no switch pins) |
+| 8.4 (DAC ramp/triangle/sine) | ✅ | GAP-400, 402 (PR 8) |
 
 ### M3 Sri Indu (8086 portion)
 
@@ -211,7 +214,7 @@ Part A — software (ALPs 1.x–7.x). Part B — hardware (8.x).
 | 4. Find largest in array | ✅ | — |
 | 5. String compare | ✅ | — |
 | 6. Block move | ✅ | — |
-| 7. 8255 PPI program | ❌ | GAP-013 (full-segment form), GAP-400, 403 |
+| 7. 8255 PPI program | 🚧 | GAP-013 (full-segment form, PR 4) — PPI ports aliased (PR 8) |
 
 ### M4 BMSIT (5 programs)
 
@@ -220,7 +223,7 @@ Part A — software (ALPs 1.x–7.x). Part B — hardware (8.x).
 | 1. Binary search on sorted array | 🚧 | GAP-010 |
 | 2. Bubble sort | 🚧 | GAP-010 |
 | 3. Reverse a string in place | 🚧 | GAP-010 |
-| 4. Recursive nCr (procedures) | 🚧 | GAP-010 (`OFFSET`), GAP-001 (`LES`-based far-pointer trick if used) |
+| 4. Recursive nCr (procedures) | ✅ | — |
 | 5. Read system time + display HH:MM:SS | ❌ | GAP-101 (RTC), GAP-200, 201 (mode get/set) |
 
 ## Tracker
@@ -230,14 +233,14 @@ This section is updated on every PR that closes a gap. A row is removed only whe
 | PR | Status | Branch | Closes gaps |
 |---|---|---|---|
 | PR 0 | not started | — | — |
-| PR 1 | not started | — | GAP-010, 011, 012, 030, 033 |
-| PR 2 | not started | — | GAP-100, 101, 102, 103 |
-| PR 3 | not started | — | GAP-200..208 |
-| PR 4 | not started | — | GAP-013, 015..018, 020, 021, 031, 032 |
-| PR 5 | not started | — | GAP-001, 014, 019, 034, 035 |
-| PR 6 | not started | — | GAP-002, 003, 110..115, 300..303 |
-| PR 7 | not started | — | GAP-104..109, 116 |
-| PR 8 | not started | — | GAP-400..403 |
+| PR 1 | merged | — | GAP-010, 011, 012, 030, 033 |
+| PR 2 | merged | — | GAP-100, 101, 102, 103 |
+| PR 3 | merged | — | GAP-200..208 |
+| PR 4 | merged | — | GAP-013, 015..018, 020, 021, 031, 032 |
+| PR 5 | merged | — | GAP-001, 014, 019, 034, 035 |
+| PR 6 | merged | — | GAP-002, 003, 110..115, 300..303 |
+| PR 7 | merged | — | GAP-104..109, 116 |
+| PR 8 | merged | — | GAP-022, 400..403 |
 
 ## Methodology — re-running this audit
 

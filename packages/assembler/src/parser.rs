@@ -40,6 +40,18 @@ pub enum Directive {
         items: Vec<DataItem>,
         span: Span,
     },
+    Dd {
+        items: Vec<DataItem>,
+        span: Span,
+    },
+    Dq {
+        items: Vec<DataItem>,
+        span: Span,
+    },
+    Dt {
+        items: Vec<DataItem>,
+        span: Span,
+    },
     /// `name EQU expr` — defines a named constant. The `expr` is held as
     /// a small AST so the encoder can resolve `$` (current location) and
     /// forward-referenced labels at a later pass. The canonical lab
@@ -69,6 +81,12 @@ pub enum ConstExpr {
     Mul(Box<ConstExpr>, Box<ConstExpr>, Span),
     Div(Box<ConstExpr>, Box<ConstExpr>, Span),
     Mod(Box<ConstExpr>, Box<ConstExpr>, Span),
+    Shl(Box<ConstExpr>, Box<ConstExpr>, Span),
+    Shr(Box<ConstExpr>, Box<ConstExpr>, Span),
+    BitAnd(Box<ConstExpr>, Box<ConstExpr>, Span),
+    BitOr(Box<ConstExpr>, Box<ConstExpr>, Span),
+    BitXor(Box<ConstExpr>, Box<ConstExpr>, Span),
+    Not(Box<ConstExpr>, Span),
 }
 
 impl ConstExpr {
@@ -83,7 +101,13 @@ impl ConstExpr {
             | Self::Sub(_, _, s)
             | Self::Mul(_, _, s)
             | Self::Div(_, _, s)
-            | Self::Mod(_, _, s) => *s,
+            | Self::Mod(_, _, s)
+            | Self::Shl(_, _, s)
+            | Self::Shr(_, _, s)
+            | Self::BitAnd(_, _, s)
+            | Self::BitOr(_, _, s)
+            | Self::BitXor(_, _, s)
+            | Self::Not(_, s) => *s,
         }
     }
 }
@@ -112,6 +136,10 @@ pub enum Operand {
         value: u32,
         span: Span,
     },
+    /// A compile-time expression in immediate position (`MOV AX, 10/2`,
+    /// `MOV DX, OFFSET msg + 4`, `MOV CX, 1 << 3`). The encoder folds
+    /// it to a concrete `Number` once labels are known.
+    Expr(ConstExpr),
     /// `[expr]` — memory operand. The encoder classifies the term list
     /// against the 8086 base/index pairs and produces the appropriate
     /// mod-r/m + displacement bytes.
@@ -172,6 +200,7 @@ impl Operand {
     pub fn span(&self) -> Span {
         match self {
             Self::Ident { span, .. } | Self::Number { span, .. } => *span,
+            Self::Expr(e) => e.span(),
             Self::Mem(m) => m.span,
         }
     }
@@ -280,7 +309,10 @@ impl Parser<'_> {
                 // here and let the directive-keyword fallthrough below
                 // parse the remainder of the line normally.
                 Token::Ident(maybe_kw)
-                    if matches!(maybe_kw.to_ascii_lowercase().as_str(), "db" | "dw" | "dd") =>
+                    if matches!(
+                        maybe_kw.to_ascii_lowercase().as_str(),
+                        "db" | "dw" | "dd" | "dq" | "dt"
+                    ) =>
                 {
                     items.push(Item::Label {
                         name: name.clone(),
@@ -344,6 +376,33 @@ impl Parser<'_> {
                     span: Span::new(kw.span.start, end),
                 }));
             }
+            "dd" => {
+                let kw = self.bump();
+                let data = self.parse_data_items()?;
+                let end = self.maybe_eat_newline();
+                items.push(Item::Directive(Directive::Dd {
+                    items: data,
+                    span: Span::new(kw.span.start, end),
+                }));
+            }
+            "dq" => {
+                let kw = self.bump();
+                let data = self.parse_data_items()?;
+                let end = self.maybe_eat_newline();
+                items.push(Item::Directive(Directive::Dq {
+                    items: data,
+                    span: Span::new(kw.span.start, end),
+                }));
+            }
+            "dt" => {
+                let kw = self.bump();
+                let data = self.parse_data_items()?;
+                let end = self.maybe_eat_newline();
+                items.push(Item::Directive(Directive::Dt {
+                    items: data,
+                    span: Span::new(kw.span.start, end),
+                }));
+            }
             _ => {
                 let mnem = self.bump();
                 let lname = head.to_ascii_lowercase();
@@ -401,70 +460,121 @@ impl Parser<'_> {
     }
 
     /// Parse a constant expression. Recursive descent over MASM
-    /// precedence: addition/subtraction binds loosest, then
-    /// multiplication/division/modulo, then unary `-` (and `+`), then
-    /// primary atoms (numbers, idents, `$`, parenthesised subexprs,
+    /// precedence (loosest to tightest): bitwise `|`, `^`, `&`, then
+    /// addition/subtraction, then multiplication/division/modulo and
+    /// shifts, then unary `-` / `+` / `~` (and `NOT`), then primary
+    /// atoms (numbers, idents, `$`, parenthesised subexprs,
     /// `OFFSET ident`). The `OFFSET` keyword is accepted as a no-op
     /// prefix because a bare label identifier already resolves to its
     /// offset in our model — we recognise it to keep MASM-style
     /// sources unmodified.
     fn parse_const_expr(&mut self) -> Result<ConstExpr, ParseError> {
-        self.parse_const_addsub()
+        let lhs = self.parse_const_unary()?;
+        self.continue_const_expr(lhs)
     }
 
-    fn parse_const_addsub(&mut self) -> Result<ConstExpr, ParseError> {
-        let mut lhs = self.parse_const_muldiv()?;
+    /// Continue a constant expression from an already-parsed left-hand
+    /// atom. Used by `parse_operand` when an immediate operand is
+    /// followed by an operator (`MOV AX, 10 / 2`, `MOV DX, OFFSET X + 4`)
+    /// and by the EQU path via `parse_const_expr`.
+    ///
+    /// Levels, loosest to tightest: `|`, `^`, `&`, `+ -`, `* / % MOD
+    /// << >>`, unary. Each level's right-hand side recurses through
+    /// the standalone `parse_const_*` entries, which bind tighter than
+    /// the enclosing level.
+    fn continue_const_expr(&mut self, mut lhs: ConstExpr) -> Result<ConstExpr, ParseError> {
         loop {
-            match self.peek().tok {
-                Token::Plus => {
-                    self.bump();
-                    let rhs = self.parse_const_muldiv()?;
-                    let span = Span::new(lhs.span().start, rhs.span().end);
-                    lhs = ConstExpr::Add(Box::new(lhs), Box::new(rhs), span);
-                }
-                Token::Minus => {
-                    self.bump();
-                    let rhs = self.parse_const_muldiv()?;
-                    let span = Span::new(lhs.span().start, rhs.span().end);
-                    lhs = ConstExpr::Sub(Box::new(lhs), Box::new(rhs), span);
-                }
-                _ => return Ok(lhs),
-            }
-        }
-    }
-
-    fn parse_const_muldiv(&mut self) -> Result<ConstExpr, ParseError> {
-        let mut lhs = self.parse_const_unary()?;
-        loop {
-            match self.peek().tok {
+            lhs = match self.peek().tok {
                 Token::Star => {
                     self.bump();
                     let rhs = self.parse_const_unary()?;
                     let span = Span::new(lhs.span().start, rhs.span().end);
-                    lhs = ConstExpr::Mul(Box::new(lhs), Box::new(rhs), span);
+                    ConstExpr::Mul(Box::new(lhs), Box::new(rhs), span)
                 }
                 Token::Slash => {
                     self.bump();
                     let rhs = self.parse_const_unary()?;
                     let span = Span::new(lhs.span().start, rhs.span().end);
-                    lhs = ConstExpr::Div(Box::new(lhs), Box::new(rhs), span);
+                    ConstExpr::Div(Box::new(lhs), Box::new(rhs), span)
                 }
                 Token::Percent => {
                     self.bump();
                     let rhs = self.parse_const_unary()?;
                     let span = Span::new(lhs.span().start, rhs.span().end);
-                    lhs = ConstExpr::Mod(Box::new(lhs), Box::new(rhs), span);
+                    ConstExpr::Mod(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::Shl => {
+                    self.bump();
+                    let rhs = self.parse_const_unary()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::Shl(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::Shr => {
+                    self.bump();
+                    let rhs = self.parse_const_unary()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::Shr(Box::new(lhs), Box::new(rhs), span)
                 }
                 // MASM also spells modulo as the `MOD` keyword.
                 Token::Ident(ref kw) if kw.eq_ignore_ascii_case("mod") => {
                     self.bump();
                     let rhs = self.parse_const_unary()?;
                     let span = Span::new(lhs.span().start, rhs.span().end);
-                    lhs = ConstExpr::Mod(Box::new(lhs), Box::new(rhs), span);
+                    ConstExpr::Mod(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::Plus => {
+                    self.bump();
+                    let rhs = self.parse_const_muldiv()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::Add(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::Minus => {
+                    self.bump();
+                    let rhs = self.parse_const_muldiv()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::Sub(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::BitAnd => {
+                    self.bump();
+                    let rhs = self.parse_const_addsub()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::BitAnd(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::BitXor => {
+                    self.bump();
+                    let rhs = self.parse_const_bitand()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::BitXor(Box::new(lhs), Box::new(rhs), span)
+                }
+                Token::BitOr => {
+                    self.bump();
+                    let rhs = self.parse_const_bitxor()?;
+                    let span = Span::new(lhs.span().start, rhs.span().end);
+                    ConstExpr::BitOr(Box::new(lhs), Box::new(rhs), span)
                 }
                 _ => return Ok(lhs),
-            }
+            };
         }
+    }
+
+    fn parse_const_bitxor(&mut self) -> Result<ConstExpr, ParseError> {
+        let lhs = self.parse_const_bitand()?;
+        self.continue_const_expr(lhs)
+    }
+
+    fn parse_const_bitand(&mut self) -> Result<ConstExpr, ParseError> {
+        let lhs = self.parse_const_addsub()?;
+        self.continue_const_expr(lhs)
+    }
+
+    fn parse_const_addsub(&mut self) -> Result<ConstExpr, ParseError> {
+        let lhs = self.parse_const_muldiv()?;
+        self.continue_const_expr(lhs)
+    }
+
+    fn parse_const_muldiv(&mut self) -> Result<ConstExpr, ParseError> {
+        let lhs = self.parse_const_unary()?;
+        self.continue_const_expr(lhs)
     }
 
     fn parse_const_unary(&mut self) -> Result<ConstExpr, ParseError> {
@@ -480,6 +590,20 @@ impl Parser<'_> {
             Token::Plus => {
                 self.bump();
                 self.parse_const_unary()
+            }
+            // Bitwise complement — MASM spells it `NOT`.
+            Token::Tilde => {
+                self.bump();
+                let inner = self.parse_const_unary()?;
+                let span = Span::new(cur.span.start, inner.span().end);
+                Ok(ConstExpr::Not(Box::new(inner), span))
+            }
+            // MASM's keyword spelling of `~`.
+            Token::Ident(ref kw) if kw.eq_ignore_ascii_case("not") => {
+                self.bump();
+                let inner = self.parse_const_unary()?;
+                let span = Span::new(cur.span.start, inner.span().end);
+                Ok(ConstExpr::Not(Box::new(inner), span))
             }
             _ => self.parse_const_primary(),
         }
@@ -684,13 +808,30 @@ impl Parser<'_> {
                             });
                         }
                         let inner = self.parse_operand()?;
+                        let hint = if lname == "byte" {
+                            MemSize::Byte
+                        } else {
+                            MemSize::Word
+                        };
+                        // `size PTR [..]` — attach the hint to the mem ref.
                         if let Operand::Mem(mut m) = inner {
-                            m.size_hint = Some(if lname == "byte" {
-                                MemSize::Byte
-                            } else {
-                                MemSize::Word
-                            });
+                            m.size_hint = Some(hint);
                             return Ok(Operand::Mem(m));
+                        }
+                        // `size PTR label` — MASM allows the brackets to be
+                        // dropped (`INC BYTE PTR var`); treat the label as a
+                        // bracketed memory reference with the size hint.
+                        if let Operand::Ident { name, span } = inner {
+                            return Ok(Operand::Mem(MemRef {
+                                terms: vec![MemTerm::Ident {
+                                    name,
+                                    sign: 1,
+                                    span,
+                                }],
+                                span,
+                                size_hint: Some(hint),
+                                seg_override: None,
+                            }));
                         }
                         return Err(ParseError {
                             span: inner.span(),
@@ -730,6 +871,11 @@ impl Parser<'_> {
 
         let cur = self.peek().clone();
         match cur.tok {
+            Token::Ident(ref kw) if kw.eq_ignore_ascii_case("not") => {
+                // MASM's keyword spelling of bitwise `~` in an operand.
+                let expr = self.parse_const_expr()?;
+                Ok(operand_from_expr(expr))
+            }
             Token::Ident(name) => {
                 // `OFFSET label` is a transparent prefix: a bare label
                 // identifier in immediate position already resolves to
@@ -742,14 +888,23 @@ impl Parser<'_> {
                         if let Token::Ident(label) = next.tok {
                             self.bump(); // OFFSET
                             self.bump(); // label
-                            return Ok(Operand::Ident {
-                                name: label,
-                                span: Span::new(cur.span.start, next.span.end),
-                            });
+                            let span = Span::new(cur.span.start, next.span.end);
+                            if !is_register_name(&label) && is_const_op_token(&self.peek().tok) {
+                                let expr =
+                                    self.continue_const_expr(ConstExpr::Ident(label, span))?;
+                                return Ok(operand_from_expr(expr));
+                            }
+                            return Ok(Operand::Ident { name: label, span });
                         }
                     }
                 }
                 self.bump();
+                // A non-register identifier followed by an operator is
+                // an expression (`MOV AX, msg + 4`), not a bare label.
+                if !is_register_name(&name) && is_const_op_token(&self.peek().tok) {
+                    let expr = self.continue_const_expr(ConstExpr::Ident(name, cur.span))?;
+                    return Ok(operand_from_expr(expr));
+                }
                 Ok(Operand::Ident {
                     name,
                     span: cur.span,
@@ -757,10 +912,23 @@ impl Parser<'_> {
             }
             Token::Number(n) => {
                 self.bump();
+                // A number followed by an operator is an expression
+                // (`MOV AX, 10 / 2`), not a plain immediate.
+                if is_const_op_token(&self.peek().tok) {
+                    let expr = self.continue_const_expr(ConstExpr::Number(n, cur.span))?;
+                    return Ok(operand_from_expr(expr));
+                }
                 Ok(Operand::Number {
                     value: n,
                     span: cur.span,
                 })
+            }
+            Token::Dollar | Token::LParen | Token::Tilde => {
+                // `$`, parenthesised, or complemented constant
+                // expressions in immediate position — hand the whole
+                // token run to the constant-expression parser.
+                let expr = self.parse_const_expr()?;
+                Ok(operand_from_expr(expr))
             }
             Token::Minus => {
                 // Allow `-N` for signed immediates.
@@ -839,6 +1007,57 @@ impl Parser<'_> {
                 message: format!("expected operand, found {other}"),
             }),
         }
+    }
+}
+
+fn is_const_op_token(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::Plus
+            | Token::Minus
+            | Token::Star
+            | Token::Slash
+            | Token::Percent
+            | Token::Shl
+            | Token::Shr
+            | Token::BitAnd
+            | Token::BitOr
+            | Token::BitXor
+    ) || matches!(tok, Token::Ident(kw) if kw.eq_ignore_ascii_case("mod"))
+}
+
+fn is_register_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "ax" | "bx"
+            | "cx"
+            | "dx"
+            | "si"
+            | "di"
+            | "bp"
+            | "sp"
+            | "al"
+            | "bl"
+            | "cl"
+            | "dl"
+            | "ah"
+            | "bh"
+            | "ch"
+            | "dh"
+            | "cs"
+            | "ds"
+            | "es"
+            | "ss"
+    )
+}
+
+/// Fold a fully-constant expression back into the plain `Number`
+/// operand the encoder already knows; keep anything with a label or
+/// `$` as `Expr` for the pass-1.75 folding pass.
+fn operand_from_expr(expr: ConstExpr) -> Operand {
+    match expr {
+        ConstExpr::Number(n, span) => Operand::Number { value: n, span },
+        other => Operand::Expr(other),
     }
 }
 

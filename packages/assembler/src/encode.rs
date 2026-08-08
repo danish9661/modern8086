@@ -334,15 +334,15 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
     let label_sizes = collect_label_sizes(program);
     let mut program_owned = program.clone();
     promote_implicit_memory_refs(&mut program_owned, &label_sizes);
-    let program = &program_owned;
+    // Pass 1: lay out items and assign label addresses.
 
     // Pass 1: lay out items and assign label addresses.
     let mut origin: u16 = 0;
     let mut cursor: u16 = 0;
     let mut labels: HashMap<String, u16> = HashMap::new();
-    let mut sizes: Vec<u16> = Vec::with_capacity(program.items.len());
+    let mut sizes: Vec<u16> = Vec::with_capacity(program_owned.items.len());
 
-    for item in &program.items {
+    for item in &program_owned.items {
         let size = match item {
             Item::Label { name, span } => {
                 if labels.contains_key(name) {
@@ -371,6 +371,9 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
             }
             Item::Directive(Directive::Db { items, .. }) => data_size(items, 1),
             Item::Directive(Directive::Dw { items, .. }) => data_size(items, 2),
+            Item::Directive(Directive::Dd { items, .. }) => data_size(items, 4),
+            Item::Directive(Directive::Dq { items, .. }) => data_size(items, 8),
+            Item::Directive(Directive::Dt { items, .. }) => data_size(items, 10),
             Item::Directive(Directive::Equ { name, span, .. }) => {
                 // EQU expressions are evaluated in the dedicated pass 1.5
                 // below, after pass 1 has placed every real label so
@@ -444,6 +447,33 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
                 }
                 Ok(eval_const_expr(l, here, labels, origin)? % rhs)
             }
+            ConstExpr::Shl(l, r, span) => {
+                let shift = eval_const_expr(r, here, labels, origin)?;
+                if !(0..=15).contains(&shift) {
+                    return Err(EncodeError {
+                        span: *span,
+                        message: "shift count out of range (0..=15)".into(),
+                    });
+                }
+                Ok(eval_const_expr(l, here, labels, origin)?.wrapping_shl(shift as u32))
+            }
+            ConstExpr::Shr(l, r, span) => {
+                let shift = eval_const_expr(r, here, labels, origin)?;
+                if !(0..=15).contains(&shift) {
+                    return Err(EncodeError {
+                        span: *span,
+                        message: "shift count out of range (0..=15)".into(),
+                    });
+                }
+                Ok(eval_const_expr(l, here, labels, origin)?.wrapping_shr(shift as u32))
+            }
+            ConstExpr::BitAnd(l, r, _) => Ok(eval_const_expr(l, here, labels, origin)?
+                & eval_const_expr(r, here, labels, origin)?),
+            ConstExpr::BitOr(l, r, _) => Ok(eval_const_expr(l, here, labels, origin)?
+                | eval_const_expr(r, here, labels, origin)?),
+            ConstExpr::BitXor(l, r, _) => Ok(eval_const_expr(l, here, labels, origin)?
+                ^ eval_const_expr(r, here, labels, origin)?),
+            ConstExpr::Not(inner, _) => Ok(!eval_const_expr(inner, here, labels, origin)?),
         }
     }
 
@@ -452,7 +482,7 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
     // order, maintaining a synthetic cursor so `$` resolves to the
     // location at the EQU's position rather than the program's end.
     let mut equ_cursor: u16 = 0;
-    for item in &program.items {
+    for item in &program_owned.items {
         match item {
             Item::Directive(Directive::Org { value, .. }) => {
                 // ORG was already validated in pass 1; just reset our
@@ -471,6 +501,15 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
             Item::Directive(Directive::Dw { items, .. }) => {
                 equ_cursor = equ_cursor.wrapping_add(data_size(items, 2));
             }
+            Item::Directive(Directive::Dd { items, .. }) => {
+                equ_cursor = equ_cursor.wrapping_add(data_size(items, 4));
+            }
+            Item::Directive(Directive::Dq { items, .. }) => {
+                equ_cursor = equ_cursor.wrapping_add(data_size(items, 8));
+            }
+            Item::Directive(Directive::Dt { items, .. }) => {
+                equ_cursor = equ_cursor.wrapping_add(data_size(items, 10));
+            }
             Item::Directive(Directive::Equ { name, expr, .. }) => {
                 let value = eval_const_expr(expr, equ_cursor, &labels, origin)?;
                 // Truncate to 16 bits silently — both addresses and
@@ -488,6 +527,47 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
         }
     }
 
+    // Pass 1.75: fold `Operand::Expr` immediates to concrete numbers.
+    // Every label (EQU values included) is known now but still
+    // pre-origin, so `eval_const_expr` resolves `$` and labels with
+    // the same semantics the EQU pass just used. `$` in an
+    // instruction operand is the address of that instruction's first
+    // byte — the location counter MASM defines at the statement.
+    let mut op_cursor: u16 = 0;
+    for (idx, item) in program_owned.items.iter_mut().enumerate() {
+        match item {
+            Item::Directive(Directive::Org { .. }) => op_cursor = 0,
+            Item::Directive(Directive::Db { items, .. }) => {
+                op_cursor = op_cursor.wrapping_add(data_size(items, 1));
+            }
+            Item::Directive(Directive::Dw { items, .. }) => {
+                op_cursor = op_cursor.wrapping_add(data_size(items, 2));
+            }
+            Item::Directive(Directive::Dd { items, .. }) => {
+                op_cursor = op_cursor.wrapping_add(data_size(items, 4));
+            }
+            Item::Directive(Directive::Dq { items, .. }) => {
+                op_cursor = op_cursor.wrapping_add(data_size(items, 8));
+            }
+            Item::Directive(Directive::Dt { items, .. }) => {
+                op_cursor = op_cursor.wrapping_add(data_size(items, 10));
+            }
+            Item::Label { .. } | Item::Directive(Directive::Equ { .. }) => {}
+            Item::Instr(instr) => {
+                for op in &mut instr.operands {
+                    if let Operand::Expr(expr) = op {
+                        let value = eval_const_expr(expr, op_cursor, &labels, origin)?;
+                        *op = Operand::Number {
+                            value: (value & 0xFFFF) as u32,
+                            span: expr.span(),
+                        };
+                    }
+                }
+                op_cursor = op_cursor.wrapping_add(sizes[idx]);
+            }
+        }
+    }
+
     // Adjust label addresses to logical addresses (origin + offset).
     for v in labels.values_mut() {
         *v = origin.wrapping_add(*v);
@@ -501,7 +581,7 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
     let mut bytes: Vec<u8> = Vec::new();
     let mut line_map: Vec<(u16, u32)> = Vec::new();
     let mut cursor: u16 = 0;
-    for (item, _size) in program.items.iter().zip(sizes.iter()) {
+    for (item, _size) in program_owned.items.iter().zip(sizes.iter()) {
         match item {
             Item::Label { .. } | Item::Directive(Directive::Org { .. } | Directive::Equ { .. }) => {
             }
@@ -510,6 +590,15 @@ pub fn encode(program: &Program) -> Result<AssembledImage, EncodeError> {
             }
             Item::Directive(Directive::Dw { items, .. }) => {
                 emit_data(items, 2, &mut bytes);
+            }
+            Item::Directive(Directive::Dd { items, .. }) => {
+                emit_data(items, 4, &mut bytes);
+            }
+            Item::Directive(Directive::Dq { items, .. }) => {
+                emit_data(items, 8, &mut bytes);
+            }
+            Item::Directive(Directive::Dt { items, .. }) => {
+                emit_data(items, 10, &mut bytes);
             }
             Item::Instr(instr) => {
                 let here = origin.wrapping_add(cursor);
@@ -669,11 +758,11 @@ fn emit_data(items: &[DataItem], width: u16, out: &mut Vec<u8>) {
     for it in items {
         match it {
             DataItem::Number(n, _) => {
-                if width == 1 {
-                    out.push(*n as u8);
-                } else {
-                    let v = *n as u16;
-                    out.extend_from_slice(&v.to_le_bytes());
+                let v = *n as u64;
+                for i in 0..width {
+                    // Values are u32 at most; bytes beyond u64 width are
+                    // always zero (DQ/DT paddings and `?` placeholders).
+                    out.push(if i < 8 { (v >> (8 * i)) as u8 } else { 0 });
                 }
             }
             DataItem::String(bytes, _) => {
@@ -681,7 +770,9 @@ fn emit_data(items: &[DataItem], width: u16, out: &mut Vec<u8>) {
                     out.extend_from_slice(bytes);
                 } else {
                     for b in bytes {
-                        out.extend_from_slice(&u16::from(*b).to_le_bytes());
+                        for i in 0..width {
+                            out.push(if i == 0 { *b } else { 0 });
+                        }
                     }
                 }
             }
@@ -767,7 +858,8 @@ fn instr_size(instr: &Instr) -> Result<u16, EncodeError> {
                 });
             }
         }
-        "inc" | "dec" if one => 1, // r16 form
+        "inc" | "dec" if one => incdec_size(&instr.operands[0])?,
+        "lds" | "les" if two => lds_size(&instr.operands[0], &instr.operands[1])?,
         "mov" if two => mov_size(&instr.operands[0], &instr.operands[1])?,
         "lea" if two => lea_size(&instr.operands[0], &instr.operands[1])?,
         "xchg" if two => xchg_size(&instr.operands[0], &instr.operands[1])?,
@@ -809,8 +901,8 @@ fn io_size(a: &Operand, b: &Operand) -> Result<u16, EncodeError> {
     // count is the same regardless of which side.
     let a_dx = ident_name(a).is_some_and(|n| n.eq_ignore_ascii_case("dx"));
     let b_dx = ident_name(b).is_some_and(|n| n.eq_ignore_ascii_case("dx"));
-    let a_imm = matches!(a, Operand::Number { .. });
-    let b_imm = matches!(b, Operand::Number { .. });
+    let a_imm = matches!(a, Operand::Number { .. } | Operand::Expr(_));
+    let b_imm = matches!(b, Operand::Number { .. } | Operand::Expr(_));
     if a_dx || b_dx {
         Ok(1)
     } else if a_imm || b_imm {
@@ -852,6 +944,56 @@ fn unary_size(op: &Operand) -> Result<u16, EncodeError> {
     })
 }
 
+/// INC / DEC sizes: `40+r` / `48+r` for r16, `FE /0` / `FE /1` (mod=11)
+/// for r8, and the `FE`/`FF` group for memory (byte vs. word via the
+/// size hint, word when absent).
+fn incdec_size(op: &Operand) -> Result<u16, EncodeError> {
+    if let Some(name) = ident_name(op) {
+        if Reg16::from_name(&name).is_some() {
+            return Ok(1); // 40+r / 48+r
+        }
+        if Reg8::from_name(&name).is_some() {
+            return Ok(2); // FE C0+r / FE C8+r
+        }
+        return Err(EncodeError {
+            span: op.span(),
+            message: format!("inc/dec expects a register or memory operand, got `{name}`"),
+        });
+    }
+    if let Operand::Mem(m) = op {
+        let enc = classify_mem(m, None)?;
+        return Ok(2 + enc.extra_bytes());
+    }
+    Err(EncodeError {
+        span: op.span(),
+        message: "inc/dec expects a register or memory operand".into(),
+    })
+}
+
+/// LDS / LES sizes: `C5 /r` / `C4 /r` — the destination must be a
+/// 16-bit register and the source a memory operand (the 4-byte far
+/// pointer). Two bytes plus any displacement.
+fn lds_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
+    let name = ident_name(dst).ok_or_else(|| EncodeError {
+        span: dst.span(),
+        message: "lds/les expects a 16-bit register destination".into(),
+    })?;
+    if Reg16::from_name(&name).is_none() {
+        return Err(EncodeError {
+            span: dst.span(),
+            message: format!("lds/les expects a 16-bit register destination, got `{name}`"),
+        });
+    }
+    if let Operand::Mem(m) = src {
+        let enc = classify_mem(m, None)?;
+        return Ok(2 + enc.extra_bytes());
+    }
+    Err(EncodeError {
+        span: src.span(),
+        message: "lds/les expects a memory source (far pointer)".into(),
+    })
+}
+
 fn test_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
     let dst_name = ident_name(dst);
     let src_name = ident_name(src);
@@ -866,19 +1008,27 @@ fn test_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
     }
     // test al/ax, imm
     if let Some(d) = dst_name.as_deref() {
-        if d.eq_ignore_ascii_case("al") && matches!(src, Operand::Number { .. }) {
+        if d.eq_ignore_ascii_case("al") && matches!(src, Operand::Number { .. } | Operand::Expr(_))
+        {
             return Ok(2); // A8 ib
         }
-        if d.eq_ignore_ascii_case("ax") && matches!(src, Operand::Number { .. }) {
+        if d.eq_ignore_ascii_case("ax") && matches!(src, Operand::Number { .. } | Operand::Expr(_))
+        {
             return Ok(3); // A9 iw
         }
         if Reg8::from_name(d).is_some()
-            && matches!(src, Operand::Number { .. } | Operand::Ident { .. })
+            && matches!(
+                src,
+                Operand::Number { .. } | Operand::Expr(_) | Operand::Ident { .. }
+            )
         {
             return Ok(3); // F6 /0 r/m, imm8
         }
         if Reg16::from_name(d).is_some()
-            && matches!(src, Operand::Number { .. } | Operand::Ident { .. })
+            && matches!(
+                src,
+                Operand::Number { .. } | Operand::Expr(_) | Operand::Ident { .. }
+            )
         {
             return Ok(4); // F7 /0 r/m, imm16
         }
@@ -943,17 +1093,32 @@ fn lea_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
             message: format!("lea destination must be a 16-bit register (got `{dname}`)"),
         });
     }
-    let m = match src {
-        Operand::Mem(m) => m,
-        _ => {
-            return Err(EncodeError {
-                span: src.span(),
-                message: "lea source must be a memory operand `[…]`".into(),
-            });
-        }
-    };
-    let enc = classify_mem(m, None)?;
+    let m = lea_mem(src)?;
+    let enc = classify_mem(&m, None)?;
     Ok(2 + enc.extra_bytes())
+}
+
+/// MASM allows `LEA SI, var` without brackets — the bare label means
+/// the offset of `var`, same as `LEA SI, [var]`. Fold either form into
+/// a memory reference so the shared classify/emit path handles it.
+fn lea_mem(src: &Operand) -> Result<MemRef, EncodeError> {
+    match src {
+        Operand::Mem(m) => Ok(m.clone()),
+        Operand::Ident { name, span } => Ok(MemRef {
+            terms: vec![MemTerm::Ident {
+                name: name.clone(),
+                sign: 1,
+                span: *span,
+            }],
+            span: *span,
+            size_hint: None,
+            seg_override: None,
+        }),
+        _ => Err(EncodeError {
+            span: src.span(),
+            message: "lea source must be a memory operand `[…]`".into(),
+        }),
+    }
 }
 
 fn xchg_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
@@ -1031,7 +1196,10 @@ fn mov_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
                 return Ok(2 + enc.extra_bytes());
             }
             // reg, imm | reg, label — B8+r ib ib (3 bytes)
-            if matches!(src, Operand::Number { .. } | Operand::Ident { .. }) {
+            if matches!(
+                src,
+                Operand::Number { .. } | Operand::Expr(_) | Operand::Ident { .. }
+            ) {
                 return Ok(3);
             }
         }
@@ -1046,7 +1214,7 @@ fn mov_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
                 let enc = classify_mem(m, None)?;
                 return Ok(2 + enc.extra_bytes());
             }
-            if matches!(src, Operand::Number { .. }) {
+            if matches!(src, Operand::Number { .. } | Operand::Expr(_)) {
                 return Ok(2);
             }
         }
@@ -1062,7 +1230,7 @@ fn mov_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
                     return Ok(2 + enc.extra_bytes());
                 }
             }
-            Operand::Number { .. } => {
+            Operand::Number { .. } | Operand::Expr(_) => {
                 // C6 modrm imm8 (3) for byte; C7 modrm imm16 (4) for word.
                 let imm_extra = if matches!(m.size_hint, Some(MemSize::Byte)) {
                     1
@@ -1111,7 +1279,7 @@ fn arith_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
     // EQU table at emit time.
     fn is_imm_like(op: &Operand) -> bool {
         match op {
-            Operand::Number { .. } => true,
+            Operand::Number { .. } | Operand::Expr(_) => true,
             Operand::Ident { name, .. } => {
                 Reg8::from_name(&name.to_ascii_lowercase()).is_none()
                     && Reg16::from_name(&name.to_ascii_lowercase()).is_none()
@@ -1156,7 +1324,7 @@ fn arith_size(dst: &Operand, src: &Operand) -> Result<u16, EncodeError> {
             }
         }
         // mem, imm — 80 /op (3 + disp) for byte, 81 /op (4 + disp) for word.
-        if let Operand::Number { .. } = src {
+        if let Operand::Number { .. } | Operand::Expr(_) = src {
             let imm_extra = if matches!(m.size_hint, Some(MemSize::Byte)) {
                 1
             } else {
@@ -1323,18 +1491,55 @@ fn emit_instr(
             }
         }
         "inc" | "dec" => {
-            let name = ident_name(&instr.operands[0]).ok_or(EncodeError {
-                span: instr.span,
-                message: "expected register operand".into(),
-            })?;
-            let r = Reg16::from_name(&name.to_ascii_lowercase()).ok_or(EncodeError {
-                span: instr.span,
-                message: format!(
-                    "inc/dec accepts only a 16-bit register in this slice (got `{name}`)"
-                ),
-            })?;
+            let sub = u8::from(m != "inc");
             let base = if m == "inc" { 0x40 } else { 0x48 };
-            out.push(base + r.code());
+            let name = ident_name(&instr.operands[0]);
+            if let Some(name) = name {
+                let lname = name.to_ascii_lowercase();
+                if let Some(r) = Reg16::from_name(&lname) {
+                    out.push(base + r.code());
+                    return Ok(());
+                }
+                if let Some(r) = Reg8::from_name(&lname) {
+                    // FE /0 (inc) or FE /1 (dec), mod=11, r/m=r8.
+                    out.push(0xFE);
+                    out.push(0xC0 | (sub << 3) | r.code());
+                    return Ok(());
+                }
+            }
+            if let Operand::Mem(mref) = &instr.operands[0] {
+                // Byte via the size hint (FE), else word (FF).
+                let byte = matches!(mref.size_hint, Some(MemSize::Byte));
+                let enc = classify_mem(mref, Some(labels))?;
+                out.push(if byte { 0xFE } else { 0xFF });
+                out.push(enc.modrm_byte(sub));
+                emit_disp(out, enc);
+                return Ok(());
+            }
+            Err(EncodeError {
+                span: instr.span,
+                message: "inc/dec expects a register or memory operand".into(),
+            })
+        }
+        "lds" | "les" => {
+            let dst = ident_name(&instr.operands[0]).ok_or(EncodeError {
+                span: instr.span,
+                message: "lds/les expects a 16-bit register destination".into(),
+            })?;
+            let r = Reg16::from_name(&dst.to_ascii_lowercase()).ok_or(EncodeError {
+                span: instr.span,
+                message: format!("lds/les expects a 16-bit register destination, got `{dst}`"),
+            })?;
+            let Operand::Mem(mref) = &instr.operands[1] else {
+                return Err(EncodeError {
+                    span: instr.span,
+                    message: "lds/les expects a memory source (far pointer)".into(),
+                });
+            };
+            let enc = classify_mem(mref, Some(labels))?;
+            out.push(if m == "lds" { 0xC5 } else { 0xC4 });
+            out.push(enc.modrm_byte(r.code()));
+            emit_disp(out, enc);
             Ok(())
         }
         "mov" => emit_mov(
@@ -1502,8 +1707,9 @@ fn emit_unary(
     }
     if let Operand::Mem(m) = op {
         let enc = classify_mem(m, Some(labels))?;
-        // Default to word width for memory; M2.3c will add BYTE PTR.
-        out.push(0xF7);
+        // Byte via the size hint (F6), else word (F7).
+        let byte = matches!(m.size_hint, Some(MemSize::Byte));
+        out.push(if byte { 0xF6 } else { 0xF7 });
         out.push(enc.modrm_byte(sub));
         emit_disp(out, enc);
         return Ok(());
@@ -1637,16 +1843,8 @@ fn emit_lea(
         span: dst.span(),
         message: format!("lea destination must be a 16-bit register (got `{dname}`)"),
     })?;
-    let m = match src {
-        Operand::Mem(m) => m,
-        _ => {
-            return Err(EncodeError {
-                span: src.span(),
-                message: "lea source must be a memory operand `[…]`".into(),
-            });
-        }
-    };
-    let enc = classify_mem(m, Some(labels))?;
+    let m = lea_mem(src)?;
+    let enc = classify_mem(&m, Some(labels))?;
     out.push(0x8D);
     out.push(enc.modrm_byte(r.code()));
     emit_disp(out, enc);
@@ -1784,6 +1982,7 @@ fn emit_mov(
                     emit_disp(out, enc);
                     return Ok(());
                 }
+                Operand::Expr(_) => unreachable!("expr immediates are folded in pass 1.75"),
             }
         }
 
@@ -1809,6 +2008,7 @@ fn emit_mov(
                     emit_disp(out, enc);
                     return Ok(());
                 }
+                Operand::Expr(_) => unreachable!("expr immediates are folded in pass 1.75"),
             }
         }
     }
@@ -2471,6 +2671,14 @@ mod tests {
     }
 
     #[test]
+    fn lea_bare_label_folds_to_mem() {
+        // MASM allows `LEA SI, var` without brackets; the bare label is
+        // the offset of `var`, exactly like `LEA SI, [var]`.
+        let bytes = asm("lea si, msg\nmsg: db 1, 2\n");
+        assert_eq!(bytes, vec![0x8D, 0x36, 0x04, 0x00, 0x01, 0x02]);
+    }
+
+    #[test]
     fn xchg_ax_reg_uses_one_byte_form() {
         // xchg ax, bx  →  90+rw  with reg=BX(3)  →  93
         let bytes = asm("xchg ax, bx\n");
@@ -2793,5 +3001,160 @@ mod tests {
                 "{op} foo should return 1",
             );
         }
+    }
+
+    // ---- PR 6: operators directly in instruction immediates ----
+
+    #[test]
+    fn immediate_division_is_folded_at_assembly_time() {
+        // `mov ax, 10 / 2` must fold to 5 at assembly time, not emit
+        // any runtime division.
+        let bytes = asm("org 100h\nmov ax, 10 / 2\nhlt\n");
+        assert_eq!(bytes, vec![0xB8, 0x05, 0x00, 0xF4]);
+    }
+
+    #[test]
+    fn immediate_mul_plus_obeys_precedence() {
+        // `8 * 4 + 2` = 34, `(2 + 3) * 4` = 20.
+        let bytes = asm("org 100h\nmov cx, 8 * 4 + 2\nmov bx, (2 + 3) * 4\nhlt\n");
+        assert_eq!(bytes, vec![0xB9, 0x22, 0x00, 0xBB, 0x14, 0x00, 0xF4]);
+    }
+
+    #[test]
+    fn immediate_shift_or_and_sub_fold() {
+        // `1 << 4 | 3` = 19 (shifts bind tighter than `|`),
+        // `0xFE & 0x0F - 1` → `&` is looser than `-`: 0xFE & (0x0F-1)
+        // = 0xFE & 0x0E = 0x0E = 14.
+        let bytes = asm("org 100h\nmov dx, 1 << 4 | 3\nmov ax, 0xFE & 0x0F - 1\nhlt\n");
+        assert_eq!(bytes, vec![0xBA, 0x13, 0x00, 0xB8, 0x0E, 0x00, 0xF4]);
+    }
+
+    #[test]
+    fn immediate_mod_keyword_folds() {
+        let bytes = asm("org 100h\nmov cx, 20 MOD 6\nhlt\n");
+        assert_eq!(bytes, vec![0xB9, 0x02, 0x00, 0xF4]);
+    }
+
+    #[test]
+    fn offset_label_plus_expression_in_immediate() {
+        // `mov dx, OFFSET msg + 4` — the whole tail must be part of
+        // the same immediate expression. After org=0x100 and
+        // `mov cx, 0` (3 bytes), msg sits at 0x103; +4 → 0x107.
+        let bytes = asm("org 100h\nmov cx, 0\nmsg: db \"hi\"\nmov dx, OFFSET msg + 4\nhlt\n");
+        assert_eq!(&bytes[3..5], b"hi");
+        assert_eq!(bytes[5], 0xBA);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0x107);
+        assert_eq!(bytes[8], 0xF4);
+    }
+
+    #[test]
+    fn immediate_div_by_zero_is_a_clear_error() {
+        let err = try_asm("org 100h\nmov ax, 5 / 0\nhlt\n").unwrap_err();
+        assert!(
+            err.contains("division by zero"),
+            "expected a divide-by-zero diagnostic, got: {err}"
+        );
+    }
+
+    // ---- PR 5: LDS/LES, BYTE PTR outside brackets, DQ/DT (GAP-001, 014, 019) ----
+
+    #[test]
+    fn lds_les_emit_c5_c4_with_mem_modrm() {
+        // lds si, [bx] → C5 37 (reg=SI(6), r/m=[BX](7))
+        assert_eq!(asm("lds si, [bx]\n"), vec![0xC5, 0x37]);
+        // les di, [bx] → C4 3F (reg=DI(7), r/m=[BX](7))
+        assert_eq!(asm("les di, [bx]\n"), vec![0xC4, 0x3F]);
+        // lds bx, [p] with a direct address → mod=00 rm=110 + disp16.
+        // p's 8 data bytes (two dd items) emit in place first.
+        let bytes = asm("org 100h\np dd 0x100, 0\nlds bx, [p]\nhlt\n");
+        assert_eq!(bytes[8], 0xC5);
+        assert_eq!(bytes[9], 0x1E); // mod=00 reg=BX(3) rm=110
+        assert_eq!(u16::from_le_bytes([bytes[10], bytes[11]]), 0x100);
+        assert_eq!(bytes[12], 0xF4);
+    }
+
+    #[test]
+    fn lds_les_require_reg16_and_mem() {
+        let err = try_asm("lds ax, bx\n").unwrap_err();
+        assert!(err.contains("memory source"), "got: {err}");
+        let err = try_asm("les al, [bx]\n").unwrap_err();
+        assert!(err.contains("16-bit register"), "got: {err}");
+    }
+
+    #[test]
+    fn byte_ptr_outside_brackets_parses_as_mem() {
+        // GAP-014: `INC BYTE PTR var` (no brackets) must be a byte
+        // memory increment. After org=0x100, var sits at 0x100.
+        let bytes = asm("org 100h\nvar db 0\ninc byte ptr var\nhlt\n");
+        assert_eq!(bytes[0], 0x00);
+        assert_eq!(&bytes[1..3], &[0xFE, 0x06]); // FE /0, mod=00 rm=110
+        assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 0x100);
+        assert_eq!(bytes[5], 0xF4);
+    }
+
+    #[test]
+    fn byte_ptr_outside_brackets_with_mov_imm() {
+        // `mov byte ptr var, 5` → C6 modrm disp16 imm8.
+        let bytes = asm("org 100h\nvar db 0\nmov byte ptr var, 5\nhlt\n");
+        assert_eq!(bytes[0], 0x00);
+        assert_eq!(bytes[1], 0xC6);
+        assert_eq!(bytes[2], 0x06);
+        assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 0x100);
+        assert_eq!(bytes[5], 0x05);
+        assert_eq!(bytes[6], 0xF4);
+    }
+
+    #[test]
+    fn inc_dec_byte_regs_and_mem_respect_hint() {
+        // inc al → FE C0, dec cl → FE C9 (mod=11, subop 0/1).
+        assert_eq!(asm("inc al\n"), vec![0xFE, 0xC0]);
+        assert_eq!(asm("dec cl\n"), vec![0xFE, 0xC9]);
+        // inc word ptr [bx] → FF 07 (word via hint), dec byte ptr [bx] → FE 0F.
+        assert_eq!(asm("inc word ptr [bx]\n"), vec![0xFF, 0x07]);
+        assert_eq!(asm("dec byte ptr [bx]\n"), vec![0xFE, 0x0F]);
+        // r16 forms keep the short 40+r / 48+r encodings.
+        assert_eq!(asm("inc bx\n"), vec![0x43]);
+        assert_eq!(asm("dec dx\n"), vec![0x4A]);
+    }
+
+    #[test]
+    fn unary_byte_hint_selects_f6_over_f7() {
+        // not byte ptr var → F6 /2 with disp16 (word default would be F7).
+        let bytes = asm("org 100h\nvar db 0\nnot byte ptr var\nhlt\n");
+        assert_eq!(bytes[0], 0x00);
+        assert_eq!(bytes[1], 0xF6);
+        assert_eq!(bytes[2], 0x16); // reg field = NOT(2), rm=110
+        assert_eq!(u16::from_le_bytes([bytes[3], bytes[4]]), 0x100);
+        assert_eq!(bytes[5], 0xF4);
+    }
+
+    #[test]
+    fn dd_dq_dt_emit_widened_little_endian() {
+        // dd → 4 bytes, dq → 8, dt → 10. `?` stays zero-filled.
+        let bytes = asm("org 100h\n\
+             b db 1\n\
+             w dw 0x1234\n\
+             d dd 0x12345678\n\
+             q dq 1\n\
+             t dt ?\n\
+             hlt\n");
+        let want: Vec<u8> = vec![
+            0x01, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF4,
+        ];
+        assert_eq!(bytes, want);
+    }
+
+    #[test]
+    fn dq_label_as_immediate_loads_address_not_value() {
+        // Labels declared with DQ stay out of the byte/word label-size
+        // table, so `mov dx, qvar` loads qvar's *address* (8086-typical
+        // The inline data emits in place: 8 bytes, then BA + the
+        // label's address (which is the start of the data, 0x100).
+        let bytes = asm("org 100h\nqvar dq 1\nmov dx, qvar\nhlt\n");
+        assert_eq!(&bytes[0..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(bytes[8], 0xBA); // mov dx, imm16
+        assert_eq!(u16::from_le_bytes([bytes[9], bytes[10]]), 0x100);
+        assert_eq!(bytes[11], 0xF4);
     }
 }

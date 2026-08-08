@@ -21,6 +21,84 @@ pub const KEYBOARD_DATA_PORT: u16 = 0x60;
 /// a byte is waiting (so polling loops can avoid blocking reads).
 pub const KEYBOARD_STATUS_PORT: u16 = 0x64;
 
+/// Legacy emu8086-compatible virtual peripherals (GAP-400). The 8255 PPI
+/// alias layer (below) mirrors `OUT` bytes onto these ports so the IDE's
+/// device panels react to manual-style programs.
+const SEVEN_SEG_PORT: u16 = 199;
+const STEPPER_PORT: u16 = 7;
+const LED_MATRIX_ROW_PORT: u16 = 10;
+
+/// One 8255 PPI chip as wired in a lab-manual trainer kit (PR 8,
+/// GAP-400..403). `base` is the decoded Port-A address, `pitch` the
+/// stride between the four registers (1 = byte-space I/O, 2 = the
+/// word-slot decode used by some kits, e.g. M3's 0FFC6H control reg).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PpiChip {
+    pub base: u16,
+    pub pitch: u16,
+}
+
+/// 8255 PPI chips emulated at the addresses the four catalogued lab
+/// manuals assume. Each chip's Port-A/B/C bytes alias onto the legacy
+/// virtual peripherals above so fast-forward (GAP-401..403) programs run
+/// unchanged: PA → 7-segment, PB → stepper coils, PC → LED-matrix row.
+pub const PPI_CHIPS: &[PpiChip] = &[
+    // M1 Hashemite MTS-8088: 0FF10H..0FF13H (1-byte pitch).
+    PpiChip {
+        base: 0x0FF10,
+        pitch: 1,
+    },
+    // M2 Gopalan 10ECL68: 0D400H..0D403H on the primary board.
+    PpiChip {
+        base: 0x0D400,
+        pitch: 1,
+    },
+    // M2 Gopalan: 0E800H..0E803H on the variant kit.
+    PpiChip {
+        base: 0x0E800,
+        pitch: 1,
+    },
+    // M3 Sri Indu: 0FFC0H/0FFC2H/0FFC4H control at 0FFC6H (pitch 2).
+    PpiChip {
+        base: 0x0FFC0,
+        pitch: 2,
+    },
+];
+
+/// Direction bit per register in the 8255 control word (mode-0 only).
+/// Bits: [7..]=mode+dir | 4=PC(hi) | 3=PA | 1=PB | 0=PC(lo); 0 = output,
+/// 1 = input. We gate PC aliasing on the upper-half bit (4).
+const PPI_PA_IN: u8 = 1 << 3;
+const PPI_PB_IN: u8 = 1 << 1;
+const PPI_PC_IN: u8 = 1 << 4;
+
+/// Live state of one emulated 8255. `control` latches the control word
+/// (mode 0 direction bits), `out` holds each port's output latch; input
+/// pins read as 0 (no switch hardware is simulated — matching the SMB
+/// keyboard contract).
+///
+/// Defaults to 0x80 (mode 0, all ports output) — the state trainer-kit
+/// monitor firmware leaves the chip in, which is why M1's dot-matrix
+/// example can drive PA/PC before ever touching the control register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ppi {
+    pub control: u8,
+    pub pa: u8,
+    pub pb: u8,
+    pub pc: u8,
+}
+
+impl Default for Ppi {
+    fn default() -> Self {
+        Self {
+            control: 0x80,
+            pa: 0,
+            pb: 0,
+            pc: 0,
+        }
+    }
+}
+
 /// 8086 8-bit register codes (REG field of mod-r/m, or low 3 bits of opcode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reg8 {
@@ -137,6 +215,11 @@ pub struct Cpu {
     /// — until then this is a plain backing store, sufficient to build
     /// programs against and to record what they wrote.
     pub ports: Box<[u8]>,
+    /// Live 8255 PPI chips (one per `PPI_CHIPS` entry, same index). The
+    /// alias layer in `port_out_u8` mirrors output bytes onto the legacy
+    /// virtual-peripheral ports so manual-style programs drive the IDE's
+    /// device panels (GAP-400..403).
+    pub ppi: Vec<Ppi>,
     /// Append-only log of every `OUT` (port, value, width). Used by the
     /// virtual-device tests to assert "the program wrote X to port Y".
     pub out_log: Vec<PortWrite>,
@@ -346,6 +429,7 @@ impl Cpu {
             stdout: Vec::new(),
             exit_code: None,
             ports: vec![0u8; 0x10000].into_boxed_slice(),
+            ppi: vec![Ppi::default(); PPI_CHIPS.len()],
             out_log: Vec::new(),
             history: Vec::new(),
             history_capacity: 0,
@@ -449,7 +533,96 @@ impl Cpu {
         // program state. Reset by constructing a new Cpu.
     }
 
+    /// Map an I/O address onto an emulated 8255 chip, returning
+    /// `(chip index, register)` where register 0/1/2/3 = PA/PB/PC/CR.
+    fn ppi_index_for_port(port: u16) -> Option<(usize, u8)> {
+        PPI_CHIPS.iter().enumerate().find_map(|(i, chip)| {
+            let dt = port.wrapping_sub(chip.base);
+            if dt % chip.pitch == 0 && dt / chip.pitch < 4 {
+                Some((i, (dt / chip.pitch) as u8))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Handle an 8255 register read. Input-direction ports read the
+    /// switch pins (always 0 — no switch hardware), output-direction
+    /// ports read their output latch (real 8255 behaviour).
+    fn ppi_read(&self, i: usize, reg: u8) -> u8 {
+        let ppi = &self.ppi[i];
+        match reg {
+            0 => {
+                if ppi.control & PPI_PA_IN != 0 {
+                    0
+                } else {
+                    ppi.pa
+                }
+            }
+            1 => {
+                if ppi.control & PPI_PB_IN != 0 {
+                    0
+                } else {
+                    ppi.pb
+                }
+            }
+            2 => {
+                if ppi.control & PPI_PC_IN != 0 {
+                    0
+                } else {
+                    ppi.pc
+                }
+            }
+            _ => ppi.control,
+        }
+    }
+
+    /// Handle an 8255 register write. The control register latches the
+    /// control word; data writes update the port latch only when the
+    /// control word marks that port output (real 8255 behaviour — a
+    /// write to an input-mode port is ignored outright, which is how
+    /// the manuals' "read configuration" programs work). Output bytes
+    /// are mirrored onto the matching legacy virtual peripheral (PA →
+    /// 7-seg, PB → stepper, PC → LED-matrix row) so the IDE panels
+    /// react.
+    fn ppi_write(&mut self, i: usize, reg: u8, value: u8) {
+        let ppi = &mut self.ppi[i];
+        if reg == 3 {
+            // Control register: latch the direction bits. Reads back
+            // via `in` from the control address.
+            ppi.control = value;
+            return;
+        }
+        let dir_in = match reg {
+            0 => ppi.control & PPI_PA_IN != 0,
+            1 => ppi.control & PPI_PB_IN != 0,
+            _ => ppi.control & PPI_PC_IN != 0,
+        };
+        if dir_in {
+            return;
+        }
+        match reg {
+            0 => ppi.pa = value,
+            1 => ppi.pb = value,
+            _ => ppi.pc = value,
+        }
+        let target = match reg {
+            0 => SEVEN_SEG_PORT,
+            1 => STEPPER_PORT,
+            _ => LED_MATRIX_ROW_PORT,
+        };
+        self.ports[target as usize] = value;
+        self.out_log.push(PortWrite {
+            port: target,
+            value: u16::from(value),
+            width: 8,
+        });
+    }
+
     fn port_in_u8(&mut self, port: u16) -> u8 {
+        if let Some((i, reg)) = Self::ppi_index_for_port(port) {
+            return self.ppi_read(i, reg);
+        }
         match port {
             // Keyboard data port: drain one byte from the FIFO. Returns
             // 0 if no key is pending — same contract as INT 21h fn 01h
@@ -469,6 +642,9 @@ impl Cpu {
         u16::from_le_bytes([lo, hi])
     }
     fn port_out_u8(&mut self, port: u16, value: u8) {
+        if let Some((i, reg)) = Self::ppi_index_for_port(port) {
+            self.ppi_write(i, reg, value);
+        }
         self.ports[port as usize] = value;
         self.out_log.push(PortWrite {
             port,
@@ -478,6 +654,16 @@ impl Cpu {
     }
     fn port_out_u16(&mut self, port: u16, value: u16) {
         let [lo, hi] = value.to_le_bytes();
+        // 16-bit I/O across an 8255 boundary (e.g. `OUT DX, AX` on a
+        // word-slot chip such as M3's) fattens into the two byte slots
+        // so each register updates independently.
+        if Self::ppi_index_for_port(port).is_some()
+            || Self::ppi_index_for_port(port.wrapping_add(1)).is_some()
+        {
+            self.port_out_u8(port, lo);
+            self.port_out_u8(port.wrapping_add(1), hi);
+            return;
+        }
         self.ports[port as usize] = lo;
         self.ports[port.wrapping_add(1) as usize] = hi;
         self.out_log.push(PortWrite {
@@ -1456,6 +1642,54 @@ impl Cpu {
         }
     }
 
+    /// Decode an effective address exactly once, then read/write through
+    /// it. Read-modify-write instructions (INC/DEC, ALU, XCHG, NOT/NEG,
+    /// shifts) must NOT call `read_rm*` + `write_rm*` with the same
+    /// mod-r/m byte: each call re-decodes the EA, and `decode_ea` fetches
+    /// the displacement from the instruction stream — the second decode
+    /// would swallow the next instruction's bytes. These helpers take the
+    /// pre-decoded `Option<EffAddr>` so the displacement is consumed
+    /// exactly once.
+    fn read_ea8(&mut self, ea: Option<EffAddr>, rm: u8, override_seg: Option<SegReg>) -> u8 {
+        if let Some(ea) = ea {
+            self.mem.read_u8(self.linear_for(ea, override_seg))
+        } else {
+            self.read_reg8(Reg8::from_code(rm))
+        }
+    }
+
+    fn read_ea16(&mut self, ea: Option<EffAddr>, rm: u8, override_seg: Option<SegReg>) -> u16 {
+        if let Some(ea) = ea {
+            self.mem.read_u16(self.linear_for(ea, override_seg))
+        } else {
+            self.read_reg16(Reg16::from_code(rm))
+        }
+    }
+
+    fn write_ea8(&mut self, ea: Option<EffAddr>, rm: u8, override_seg: Option<SegReg>, value: u8) {
+        if let Some(ea) = ea {
+            let lin = self.linear_for(ea, override_seg);
+            self.mem.write_u8(lin, value);
+        } else {
+            self.write_reg8(Reg8::from_code(rm), value);
+        }
+    }
+
+    fn write_ea16(
+        &mut self,
+        ea: Option<EffAddr>,
+        rm: u8,
+        override_seg: Option<SegReg>,
+        value: u16,
+    ) {
+        if let Some(ea) = ea {
+            let lin = self.linear_for(ea, override_seg);
+            self.mem.write_u16(lin, value);
+        } else {
+            self.write_reg16(Reg16::from_code(rm), value);
+        }
+    }
+
     /// Step SI by `delta` bytes, observing the direction flag (DF=0 means
     /// forward, DF=1 means backward, per the 8086 manual).
     fn string_step_si(&mut self, delta: u16) {
@@ -1940,21 +2174,25 @@ impl Cpu {
             0x86 => {
                 let modrm = self.fetch_u8();
                 let reg = (modrm >> 3) & 0b111;
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
                 let r = Reg8::from_code(reg);
                 let a = self.read_reg8(r);
-                let b = self.read_rm8(modrm, override_seg);
+                let b = self.read_ea8(ea, rm, override_seg);
                 self.write_reg8(r, b);
-                self.write_rm8(modrm, override_seg, a);
+                self.write_ea8(ea, rm, override_seg, a);
                 rec.mnemonic = "xchg";
             }
             0x87 => {
                 let modrm = self.fetch_u8();
                 let reg = (modrm >> 3) & 0b111;
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
                 let r = Reg16::from_code(reg);
                 let a = self.read_reg16(r);
-                let b = self.read_rm16(modrm, override_seg);
+                let b = self.read_ea16(ea, rm, override_seg);
                 self.write_reg16(r, b);
-                self.write_rm16(modrm, override_seg, a);
+                self.write_ea16(ea, rm, override_seg, a);
                 rec.mnemonic = "xchg";
             }
 
@@ -1973,23 +2211,27 @@ impl Cpu {
                     0 => {
                         let modrm = self.fetch_u8();
                         let reg = (modrm >> 3) & 0b111;
-                        let a = self.read_rm8(modrm, override_seg);
+                        let rm = modrm & 0b111;
+                        let ea = self.decode_ea(modrm);
+                        let a = self.read_ea8(ea, rm, override_seg);
                         let b = self.read_reg8(Reg8::from_code(reg));
                         let (r, f, w) = self.alu_apply8(kind, a, b);
                         self.regs.flags = f;
                         if w {
-                            self.write_rm8(modrm, override_seg, r);
+                            self.write_ea8(ea, rm, override_seg, r);
                         }
                     }
                     1 => {
                         let modrm = self.fetch_u8();
                         let reg = (modrm >> 3) & 0b111;
-                        let a = self.read_rm16(modrm, override_seg);
+                        let rm = modrm & 0b111;
+                        let ea = self.decode_ea(modrm);
+                        let a = self.read_ea16(ea, rm, override_seg);
                         let b = self.read_reg16(Reg16::from_code(reg));
                         let (r, f, w) = self.alu_apply16(kind, 0, a, b);
                         self.regs.flags = f;
                         if w {
-                            self.write_rm16(modrm, override_seg, r);
+                            self.write_ea16(ea, rm, override_seg, r);
                         }
                     }
                     2 => {
@@ -2041,38 +2283,44 @@ impl Cpu {
             0x80 | 0x82 => {
                 let modrm = self.fetch_u8();
                 let kind = (modrm >> 3) & 0b111;
-                let a = self.read_rm8(modrm, override_seg);
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
+                let a = self.read_ea8(ea, rm, override_seg);
                 let b = self.fetch_u8();
                 rec.mnemonic = Self::alu_mnemonic(kind);
                 let (r, f, w) = self.alu_apply8(kind, a, b);
                 self.regs.flags = f;
                 if w {
-                    self.write_rm8(modrm, override_seg, r);
+                    self.write_ea8(ea, rm, override_seg, r);
                 }
             }
             0x81 => {
                 let modrm = self.fetch_u8();
                 let kind = (modrm >> 3) & 0b111;
-                let a = self.read_rm16(modrm, override_seg);
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
+                let a = self.read_ea16(ea, rm, override_seg);
                 let b = self.fetch_u16();
                 rec.mnemonic = Self::alu_mnemonic(kind);
                 let (r, f, w) = self.alu_apply16(kind, 0, a, b);
                 self.regs.flags = f;
                 if w {
-                    self.write_rm16(modrm, override_seg, r);
+                    self.write_ea16(ea, rm, override_seg, r);
                 }
             }
             0x83 => {
                 let modrm = self.fetch_u8();
                 let kind = (modrm >> 3) & 0b111;
-                let a = self.read_rm16(modrm, override_seg);
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
+                let a = self.read_ea16(ea, rm, override_seg);
                 // Sign-extend imm8 to 16 bits.
                 let b = self.fetch_u8() as i8 as i16 as u16;
                 rec.mnemonic = Self::alu_mnemonic(kind);
                 let (r, f, w) = self.alu_apply16(kind, 0, a, b);
                 self.regs.flags = f;
                 if w {
-                    self.write_rm16(modrm, override_seg, r);
+                    self.write_ea16(ea, rm, override_seg, r);
                 }
             }
 
@@ -2136,8 +2384,10 @@ impl Cpu {
             0xFE => {
                 let modrm = self.fetch_u8();
                 let sub = (modrm >> 3) & 0b111;
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
                 let cf = self.regs.flags.get(Flags::CF);
-                let a = self.read_rm8(modrm, override_seg);
+                let a = self.read_ea8(ea, rm, override_seg);
                 let (v, f, name) = match sub {
                     0 => {
                         let (v, f) = alu::inc8(a, cf);
@@ -2157,7 +2407,7 @@ impl Cpu {
                 };
                 if rec.stopped.is_none() {
                     self.regs.flags = f;
-                    self.write_rm8(modrm, override_seg, v);
+                    self.write_ea8(ea, rm, override_seg, v);
                     rec.mnemonic = name;
                 }
             }
@@ -2194,18 +2444,20 @@ impl Cpu {
                     }
                 } else {
                     let cf = self.regs.flags.get(Flags::CF);
-                    let a = self.read_rm16(modrm, override_seg);
+                    let rm = modrm & 0b111;
+                    let ea = self.decode_ea(modrm);
+                    let a = self.read_ea16(ea, rm, override_seg);
                     match sub {
                         0 => {
                             let (v, f) = alu::inc16(a, cf);
                             self.regs.flags = f;
-                            self.write_rm16(modrm, override_seg, v);
+                            self.write_ea16(ea, rm, override_seg, v);
                             rec.mnemonic = "inc";
                         }
                         1 => {
                             let (v, f) = alu::dec16(a, cf);
                             self.regs.flags = f;
-                            self.write_rm16(modrm, override_seg, v);
+                            self.write_ea16(ea, rm, override_seg, v);
                             rec.mnemonic = "dec";
                         }
                         2 => {
@@ -2240,7 +2492,9 @@ impl Cpu {
             0xF6 => {
                 let modrm = self.fetch_u8();
                 let sub = (modrm >> 3) & 0b111;
-                let a = self.read_rm8(modrm, override_seg);
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
+                let a = self.read_ea8(ea, rm, override_seg);
                 match sub {
                     0 | 1 => {
                         let imm = self.fetch_u8();
@@ -2250,13 +2504,13 @@ impl Cpu {
                     }
                     2 => {
                         let v = alu::not8(a);
-                        self.write_rm8(modrm, override_seg, v);
+                        self.write_ea8(ea, rm, override_seg, v);
                         rec.mnemonic = "not";
                     }
                     3 => {
                         let (v, f) = alu::neg8(a);
                         self.regs.flags = f;
-                        self.write_rm8(modrm, override_seg, v);
+                        self.write_ea8(ea, rm, override_seg, v);
                         rec.mnemonic = "neg";
                     }
                     4 => {
@@ -2319,7 +2573,9 @@ impl Cpu {
             0xF7 => {
                 let modrm = self.fetch_u8();
                 let sub = (modrm >> 3) & 0b111;
-                let a = self.read_rm16(modrm, override_seg);
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
+                let a = self.read_ea16(ea, rm, override_seg);
                 match sub {
                     0 | 1 => {
                         let imm = self.fetch_u16();
@@ -2329,13 +2585,13 @@ impl Cpu {
                     }
                     2 => {
                         let v = alu::not16(a);
-                        self.write_rm16(modrm, override_seg, v);
+                        self.write_ea16(ea, rm, override_seg, v);
                         rec.mnemonic = "not";
                     }
                     3 => {
                         let (v, f) = alu::neg16(a);
                         self.regs.flags = f;
-                        self.write_rm16(modrm, override_seg, v);
+                        self.write_ea16(ea, rm, override_seg, v);
                         rec.mnemonic = "neg";
                     }
                     4 => {
@@ -2598,11 +2854,13 @@ impl Cpu {
             0xD0..=0xD3 => {
                 let modrm = self.fetch_u8();
                 let sub = (modrm >> 3) & 0b111;
+                let rm = modrm & 0b111;
+                let ea = self.decode_ea(modrm);
                 let count: u8 = if op & 0b10 == 0 { 1 } else { self.regs.cl() };
                 let prev = self.regs.flags;
                 if op & 0b01 == 0 {
                     // 8-bit form.
-                    let a = self.read_rm8(modrm, override_seg);
+                    let a = self.read_ea8(ea, rm, override_seg);
                     let (v, f, name) = match sub {
                         0 => {
                             let (v, f) = alu::rol8(a, count, prev);
@@ -2634,11 +2892,11 @@ impl Cpu {
                         }
                     };
                     self.regs.flags = f;
-                    self.write_rm8(modrm, override_seg, v);
+                    self.write_ea8(ea, rm, override_seg, v);
                     rec.mnemonic = name;
                 } else {
                     // 16-bit form.
-                    let a = self.read_rm16(modrm, override_seg);
+                    let a = self.read_ea16(ea, rm, override_seg);
                     let (v, f, name) = match sub {
                         0 => {
                             let (v, f) = alu::rol16(a, count, prev);
@@ -2670,7 +2928,7 @@ impl Cpu {
                         }
                     };
                     self.regs.flags = f;
-                    self.write_rm16(modrm, override_seg, v);
+                    self.write_ea16(ea, rm, override_seg, v);
                     rec.mnemonic = name;
                 }
             }
@@ -3260,6 +3518,32 @@ mod tests {
         assert!(c.regs.flags.get(Flags::OF));
         assert!(c.regs.flags.get(Flags::SF));
         assert!(c.regs.flags.get(Flags::CF), "INC must not clobber CF");
+    }
+
+    #[test]
+    fn inc_byte_at_absolute_addr_consumes_disp_once() {
+        // Regression: read-modify-write on a mod=00 rm=110 (absolute
+        // disp16) operand used to decode the effective address TWICE,
+        // swallowing the disp16 twice and skipping the next instruction.
+        // Program: inc byte ptr [0x0200] ; mov al, 0x5A ; hlt
+        //   FE 06 00 02 B0 5A F4
+        let c = run(&[0xFE, 0x06, 0x00, 0x02, 0xB0, 0x5A, 0xF4]);
+        // load_com puts DS at 0x0700, so [0x0200] lives at linear 0x7200.
+        assert_eq!(c.mem.read_u8(0x7200), 1, "inc must land on [0x0200]");
+        // If the disp had been consumed twice, the MOV AL, 5A would be
+        // skipped and AL would stay 0.
+        assert_eq!(c.regs.al(), 0x5A, "instruction after inc must execute");
+        assert_eq!(c.regs.ip, 0x107);
+    }
+
+    #[test]
+    fn alu_rmw_at_absolute_addr_consumes_disp_once() {
+        // Same regression for the ALU group: add byte ptr [0x0200], 5
+        // ; mov al, 0x5A ; hlt.  80 06 00 02 05 B0 5A F4
+        let c = run(&[0x80, 0x06, 0x00, 0x02, 0x05, 0xB0, 0x5A, 0xF4]);
+        assert_eq!(c.mem.read_u8(0x7200), 5);
+        assert_eq!(c.regs.al(), 0x5A);
+        assert_eq!(c.regs.ip, 0x108);
     }
 
     #[test]
@@ -3945,6 +4229,98 @@ mod tests {
     }
 
     // ---- PR 6: minor INT handlers, mouse, prefix bytes ----
+
+    // ---- PR 8: 8255 PPI port aliasing (GAP-400..403) ----
+
+    #[test]
+    fn ppi_m1_all_output_mirrors_seven_seg() {
+        // mov dx, 0x11  ; (byte 0, then hi)
+        // BA 13 FF  B0 80  EE   ; mov dx, 0x177; mov al, 0x80; out dx, al
+        // BA 10 FF  B0 06  EE   ; mov dx, 0xFF10; mov al, 0x06; out dx, al  (seg code)
+        // F4
+        let c = run(&[
+            0xBA, 0x13, 0xFF, 0xB0, 0x80, 0xEE, 0xBA, 0x10, 0xFF, 0xB0, 0x06, 0xEE, 0xF4,
+        ]);
+        assert_eq!(c.ppi[0].control, 0x80);
+        assert_eq!(c.ppi[0].pa, 0x06);
+        // The 7-segment panel reads port 199.
+        assert_eq!(c.ports[SEVEN_SEG_PORT as usize], 0x06);
+        assert!(c
+            .out_log
+            .iter()
+            .any(|w| w.port == SEVEN_SEG_PORT && w.value == 6));
+        // PPI port itself keeps the backing-store write for trace view.
+        assert_eq!(c.ports[0xFF10], 0x06);
+    }
+
+    #[test]
+    fn ppi_default_control_is_all_output() {
+        // No control word written — trainer firmware default. The M1
+        // dot-matrix program drives PA/PC immediately.
+        // BA 12 FF B0 10 EE (PC = row) ; BA 10 FF B0 FF EE (PA = data)
+        let c = run(&[
+            0xBA, 0x12, 0xFF, 0xB0, 0x10, 0xEE, 0xBA, 0x10, 0xFF, 0xB0, 0xFF, 0xEE, 0xF4,
+        ]);
+        assert_eq!(c.ports[SEVEN_SEG_PORT as usize], 0xFF);
+        assert_eq!(c.ports[0x0A], 0x10); // LED-matrix row (port 10)
+    }
+
+    #[test]
+    fn ppi_input_mode_ignores_writes_and_reads_pins() {
+        // control word 0x98 (PA in via bit 3, mode 0) then write+read PA.
+        // BA 13 FF ; B0 98 ; EE ; BA 10 FF ; B0 55 ; EE ; BA 10 FF ; ED ; F4
+        let c = run(&[
+            0xBA, 0x13, 0xFF, 0xB0, 0x98, 0xEE, 0xBA, 0x10, 0xFF, 0xB0, 0x55, 0xEE, 0xBA, 0x10,
+            0xFF, 0xED, 0xF4,
+        ]);
+        // Write ignored (input mode), read returns the pins (0).
+        assert_eq!(c.regs.al(), 0);
+        assert_eq!(c.ppi[0].pa, 0x00);
+        assert_eq!(c.ports[SEVEN_SEG_PORT as usize], 0x00);
+    }
+
+    #[test]
+    fn ppi_output_port_reads_back_latch() {
+        // control 0x80, out PA=0x3F, then in PA → 0x3F.
+        let c = run(&[
+            0xBA, 0x13, 0xFF, 0xB0, 0x80, 0xEE, 0xBA, 0x10, 0xFF, 0xB0, 0x3F, 0xEE, 0xBA, 0x10,
+            0xFF, 0xED, 0xF4,
+        ]);
+        assert_eq!(c.regs.al(), 0x3F);
+    }
+
+    #[test]
+    fn ppi_m2_variant_kit_stepper_and_m3_word_slot() {
+        // M2 variant kit: control at 0xE803 0x80, PB at 0xE801 = 0x01.
+        let mut c = Cpu::new();
+        // 0xE803 base 0xE800 pitch 1 → PB=+1, CR=+3.
+        c.load_com(&[
+            0xBA, 0x03, 0xE8, 0xB0, 0x80, 0xEE, 0xBA, 0x01, 0xE8, 0xB0, 0x01, 0xEE, 0xF4,
+        ]);
+        c.run_until_halt(16);
+        assert_eq!(c.ppi[2].pb, 0x01);
+        assert_eq!(c.ports[7], 0x01); // stepper coil drive
+
+        // M3 Sri Indu word-slot map: PA 0x3F at 0xFFC0, control
+        // written to 0xFFC6 lands on the chip's control register.
+        let mut c = Cpu::new();
+        c.load_com(&[
+            0xBA, 0xC0, 0xFF, 0xB0, 0x3F, 0xEE, 0xBA, 0xC6, 0xFF, 0xB0, 0x80, 0xEE, 0xF4,
+        ]);
+        c.run_until_halt(16);
+        assert_eq!(c.ppi[3].pa, 0x3F);
+        assert_eq!(c.ppi[3].control, 0x80);
+        assert_eq!(c.ports[SEVEN_SEG_PORT as usize], 0x3F);
+    }
+
+    #[test]
+    fn ppi_control_read_returns_control_word() {
+        // Write 0x8A then read back the control register.
+        let c = run(&[
+            0xBA, 0x13, 0xFF, 0xB0, 0x8A, 0xEE, 0xBA, 0x13, 0xFF, 0xED, 0xF4,
+        ]);
+        assert_eq!(c.regs.al(), 0x8A);
+    }
 
     #[test]
     fn int21_ah05_routes_to_printer_port() {

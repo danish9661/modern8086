@@ -975,4 +975,59 @@ hlt
         // And `vfs_paths` lists it.
         assert!(e.vfs_paths().contains("in.txt"), "{}", e.vfs_paths());
     }
+
+    #[test]
+    fn ppi_m2_7seg_manual_source_runs_unchanged() {
+        // M2 Gopalan 8.2 verbatim shape: control word written to
+        // 0D403H, segment code OUT to PA at 0D400H. The alias layer
+        // mirrors PA onto the legacy port-199 7-segment display.
+        let src = "\
+            org 100h\n\
+            mov dx, 0D403h\n\
+            mov al, 80h\n\
+            out dx, al\n\
+            mov dx, 0D400h\n\
+            mov al, 06h\n\
+            out dx, al\n\
+            mov ax, 4C00h\n\
+            int 21h\n\
+        ";
+        let mut e = Emulator::new();
+        let load = e.load_source(src);
+        assert!(load.contains("\"ok\":true"), "load: {load}");
+        let _ = e.run(10_000);
+        assert_eq!(e.port_byte(199), 0x06);
+    }
+
+    #[test]
+    fn ppi_m1_stepper_via_pb_counts_steps() {
+        // M1 stepper variant writing coil wave to PB at 0FF11H after
+        // programming the control register at 0FF13H. The mirror onto
+        // port 7 feeds the IDE's stepper-step reconstruction.
+        let src = "\
+            org 100h\n\
+            mov dx, 0FF13h\n\
+            mov al, 80h\n\
+            out dx, al\n\
+            mov cx, 8\n\
+            xor bx, bx\n\
+            wave:\n\
+            mov si, wave_data\n\
+            add si, bx\n\
+            lodsb\n\
+            mov dx, 0FF11h\n\
+            out dx, al\n\
+            inc bx\n\
+            and bx, 3\n\
+            loop wave\n\
+            mov ax, 4C00h\n\
+            int 21h\n\
+            wave_data: db 1, 2, 4, 8\n\
+        ";
+        let mut e = Emulator::new();
+        let load = e.load_source(src);
+        assert!(load.contains("\"ok\":true"), "load: {load}");
+        let _ = e.run(10_000);
+        assert_eq!(e.stepper_steps(), 8);
+    }
 }

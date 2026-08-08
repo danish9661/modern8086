@@ -40,6 +40,18 @@ pub enum Token {
     /// `%` — modulo in constant expressions. (MASM also accepts the `MOD`
     /// keyword for the same operation; we recognise both.)
     Percent,
+    /// `<<` — left shift in constant expressions (MASM `SHL`).
+    Shl,
+    /// `>>` — right shift in constant expressions (MASM `SHR`).
+    Shr,
+    /// `&` — bitwise AND in constant expressions (MASM `AND`).
+    BitAnd,
+    /// `|` — bitwise OR in constant expressions (MASM `OR`).
+    BitOr,
+    /// `^` — bitwise XOR in constant expressions (MASM `XOR`).
+    BitXor,
+    /// `~` — bitwise NOT in constant expressions (MASM `NOT`).
+    Tilde,
     /// `$` — current-location counter. Evaluates to the address of the
     /// next byte to be emitted in the current segment, used in the
     /// canonical `LEN EQU $-MSG` length-of-data idiom.
@@ -65,6 +77,12 @@ impl fmt::Display for Token {
             Self::Star => f.write_str("*"),
             Self::Slash => f.write_str("/"),
             Self::Percent => f.write_str("%"),
+            Self::Shl => f.write_str("<<"),
+            Self::Shr => f.write_str(">>"),
+            Self::BitAnd => f.write_str("&"),
+            Self::BitOr => f.write_str("|"),
+            Self::BitXor => f.write_str("^"),
+            Self::Tilde => f.write_str("~"),
             Self::Dollar => f.write_str("$"),
             Self::Newline => f.write_str("newline"),
             Self::Eof => f.write_str("end of file"),
@@ -125,6 +143,25 @@ pub fn tokenize(src: &str) -> Result<Vec<Spanned>, LexError> {
         line_just_started = false;
         let start = i;
 
+        // Two-character shift operators `<<` / `>>`. A lone `<` / `>`
+        // is not part of the 8086 grammar, so a single occurrence is
+        // an error rather than a token.
+        if b == b'<' || b == b'>' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b {
+                let tok = if b == b'<' { Token::Shl } else { Token::Shr };
+                i += 2;
+                out.push(Spanned {
+                    tok,
+                    span: Span::new(start, i),
+                });
+                continue;
+            }
+            return Err(LexError {
+                pos: i,
+                msg: format!("unexpected character `{}`", b as char),
+            });
+        }
+
         // Punctuation.
         let punct = match b {
             b',' => Some(Token::Comma),
@@ -138,6 +175,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Spanned>, LexError> {
             b'*' => Some(Token::Star),
             b'/' => Some(Token::Slash),
             b'%' => Some(Token::Percent),
+            b'&' => Some(Token::BitAnd),
+            b'|' => Some(Token::BitOr),
+            b'^' => Some(Token::BitXor),
+            b'~' => Some(Token::Tilde),
             b'$' => Some(Token::Dollar),
             // MASM's "uninitialized" placeholder in `db ?` / `dw ?` /
             // `dd ?` data declarations. Surfaced as an identifier so
@@ -420,6 +461,50 @@ mod tests {
                 Token::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn shift_and_bitwise_operator_tokens() {
+        // GAP-034 / GAP-035. `<<`, `>>`, `&`, `|`, `^`, `~` must round-
+        // trip through `Display` so diagnostics name them readably.
+        assert_eq!(
+            toks("a << b >> c & d | e ^ f ~ g"),
+            vec![
+                Token::Ident("a".into()),
+                Token::Shl,
+                Token::Ident("b".into()),
+                Token::Shr,
+                Token::Ident("c".into()),
+                Token::BitAnd,
+                Token::Ident("d".into()),
+                Token::BitOr,
+                Token::Ident("e".into()),
+                Token::BitXor,
+                Token::Ident("f".into()),
+                Token::Tilde,
+                Token::Ident("g".into()),
+                Token::Eof,
+            ]
+        );
+        for tok in [
+            Token::Shl,
+            Token::Shr,
+            Token::BitAnd,
+            Token::BitOr,
+            Token::BitXor,
+            Token::Tilde,
+        ] {
+            let s = format!("{tok}");
+            assert_eq!(tokenize(&s).unwrap()[0].tok, tok);
+        }
+    }
+
+    #[test]
+    fn lone_angle_bracket_is_a_lex_error() {
+        assert!(tokenize("a < b").is_err());
+        assert!(tokenize(">").is_err());
+        // But paired brackets lex cleanly.
+        assert!(tokenize("a << b").is_ok());
     }
 
     #[test]

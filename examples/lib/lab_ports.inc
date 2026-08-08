@@ -1,24 +1,31 @@
 ; lab_ports.inc — symbolic names for modern8086's native virtual
-; peripherals + per-lab-manual aliasing notes.
+; peripherals + per-lab-manual aliasing notes (PR 8, GAP-400..403).
 ;
 ; Why this file exists
 ; --------------------
 ; The four 8086 lab manuals catalogued in docs/lab-manual-audit.md
 ; (Hashemite MTS-8088 / Gopalan 10ECL68 / Sri Indu / BMSIT 15CSL48)
-; assume 8255 PPI hardware-trainer port maps that don't match our
-; virtual port set:
+; drive their hardware through 8255 PPI chips wired to trainer ports.
+; Since PR 8, the emulator does this transparently (Option A): the
+; chip is emulated at the manuals' addresses, and output bytes mirror
+; onto the legacy virtual peripherals below, so most manual programs
+; run as written:
 ;
-;   M1 Hashemite : 0FF10H..0FF13H (PA / PB / PC / Control Register)
-;   M2 Gopalan   : 0D400H/0D402H and 0E800H/0E802H (kit variants)
-;   M3 Sri Indu  : 0FFC0H..0FFC6H
+;   PA on any kit base -> 7-segment (SEVEN_SEG_PORT)
+;   PB on any kit base -> stepper coils (STEPPER_PORT)
+;   PC on any kit base -> LED-matrix row select (LED_MATRIX_ROW)
 ;
-; To run those manuals' programs unchanged we'd need an aliasing
-; layer in the emulator, but the same 8255 address drives different
-; peripherals in different experiments — there's no single map. So
-; this include offers symbolic port names instead. To port a lab
-; program: replace its `PA EQU 0FF10H` block with `INCLUDE "lib/
-; lab_ports.inc"` and rename the manual's PA/PB/PC references to the
-; matching native symbol below (see the per-experiment table).
+; Kit bases: M1 0FF10H..0FF13H | M2 0D400H..0D403H and 0E800H..0E803H
+; | M3 0FFC0H/0FFC2H/0FFC4H + control at 0FFC6H. The 8255 control
+; register is honoured (mode-0 direction bits): writes to input-mode
+; ports are ignored, reads return the pin byte (0 — no switch
+; hardware). See include files mts8088.inc / gopalan.inc /
+; sriindu.inc for the per-manual names.
+;
+; An experiment wired to a DIFFERENT peripheral than the default
+; routes above ("unusual layout", e.g. M1 Experiment 7's dot-matrix
+; drives PA on the LED data bus) can substitute the matching native
+; symbol below.
 ;
 ; Native peripherals on modern8086
 ; ------------------------------------
@@ -32,18 +39,18 @@ ROBOT_PORT          EQU 12          ; robot command port (0..4)
 
 ; Per-experiment port mapping cheat-sheet
 ; ---------------------------------------
-;   Manual / experiment       | Manual symbol | Replace with
+;   Manual / experiment       | Manual symbol | Runs as (emulator alias)
 ;   --------------------------+---------------+----------------------
-;   M1 Exp 8 (stepper)        | PA = 0FF10H   | STEPPER_PORT
-;   M1 Exp 9 (dot-matrix)     | PA = 0FF10H   | LED_MATRIX_ROW
-;                             | PB = 0FF11H   | LED_MATRIX_DATA
-;   M2 8.1 (7-seg via 8255)   | PA = 0D400H   | SEVEN_SEG_PORT
-;   M2 8.2 (stepper)          | PB = 0D402H   | STEPPER_PORT
-;   M2 8.3 (matrix keyboard)  |   ---         | not yet emulated
-;   M2 8.4 (DAC ramp)         |   ---         | not yet emulated
+;   M1 Exp 6 (7-seg sequence) | PA = 0FF10H   | SEVEN_SEG_PORT
+;   M1 Exp 7 (dot-matrix)     | PC = 0FF12H   | LED_MATRIX_ROW
+;                             | PA = 0FF10H   | (unusual — see below)
+;   M1 Exp 8 (stepper)        | PA = 0FF10H   | (unusual — see below)
+;   M2 8.1 (matrix keyboard)  | PA = 0D400H   | reads 0 (no switches)
+;   M2 8.2 (7-seg via 8255)   | PA = 0D400H   | SEVEN_SEG_PORT
+;   M2 8.3 (LED readback)     | PA = 0D400H   | SEVEN_SEG_PORT
 ;   M3 PPI program            | PA = 0FFC0H   | SEVEN_SEG_PORT
 ;
-; The 8255 control-register write (`OUT CR, AL` with a mode byte) is
-; a no-op on modern8086 — our virtual peripherals don't have
-; configurable directions. Lab programs that emit a control-word can
-; either drop the line or `OUT 0, AL` to a harmless port.
+; For a non-default wiring point the instruction's DESTINATION at the
+; right native bus, e.g. the M1 Experiment 7 dot-matrix driver:
+;   row select byte  -> LED_MATRIX_ROW   (port 10)
+;   row pixel data   -> LED_MATRIX_DATA  (port 9)
